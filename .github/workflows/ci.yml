@@ -30,10 +30,10 @@ env:
   # disk with full debug info). The Windows test legs drop debuginfo entirely (see the test job).
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
-# Each event has its own lane; a new main push supersedes the previous main push.
+# Keep each main push independent. A newer commit only supersedes older PR runs.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Which OSes the test job runs on. main, manual runs and PRs labelled `full-ci` get Linux and
@@ -47,6 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       legs: ${{ steps.pick.outputs.legs }}
+      web: ${{ steps.pick.outputs.web }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,7 +69,16 @@ jobs:
           all="[$linux,$(win unit),$(win integration)]"
           if [ "$EVENT" != pull_request ] || [ "$FULL" = true ]; then
             echo "legs=$all" >> "$GITHUB_OUTPUT"
+            echo "web=true" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          # The browser build (a fat-LTO wasm build) runs only when something it compiles or
+          # packages changed: the web app and its packaging, crate sources and manifests (the web
+          # build compiles nearly every crate), the workspace manifests and this workflow.
+          if git diff --name-only "$BASE" HEAD | grep -Eq '^(apps/photocraft-web(-boot)?/|packaging/web/|packaging/env\.sh$|crates/[^/]+/(src/|Cargo\.toml$|build\.rs$)|Cargo\.(toml|lock)$|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yml$)'; then
+            echo "web=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "web=false" >> "$GITHUB_OUTPUT"
           fi
           if git diff --name-only "$BASE" HEAD | grep -Eq '^(apps/|crates/(ui-egui|text|gpu|tablet|heif)/|Cargo\.lock$|(.*/)?build\.rs$|\.github/workflows/ci\.yml$)'; then
             echo "legs=$all" >> "$GITHUB_OUTPUT"
@@ -81,9 +91,6 @@ jobs:
     name: test (${{ matrix.os }}${{ matrix.part != 'all' && format(', {0}', matrix.part) || '' }})
     needs: platforms
     runs-on: ${{ matrix.os }}
-    concurrency:
-      group: ci-test-${{ github.event_name }}-${{ github.ref }}-${{ matrix.os }}-${{ matrix.part }}
-      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
@@ -277,7 +284,6 @@ jobs:
 
   corpus:
     timeout-minutes: 30
-    if: github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     # Real-file corpus tests (cargo feature `corpus`). The corpora are
     # pinned in xtask/src/corpus_pins.rs and sha256-verified (xtask/*.sha256) after both a cache
     # restore and a download; a missing corpus fails the tests. The cache key changes only when a
@@ -310,7 +316,6 @@ jobs:
         run: cargo xtask test-corpus
 
   wasm:
-    if: github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 30
     name: wasm32 check
     runs-on: ubuntu-latest
@@ -330,8 +335,8 @@ jobs:
   web:
     timeout-minutes: 60
     name: web build and wasm size gate
-    # The merge queue verifies the packaged browser build before main receives it.
-    if: github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
+    needs: platforms
+    if: needs.platforms.outputs.web == 'true'
     runs-on: ubuntu-latest
     env:
       # Match release.yml so PR results reflect what would actually ship.
@@ -376,7 +381,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p photocraft-engine --test panic_hunt -- --ignored

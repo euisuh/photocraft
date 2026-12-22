@@ -11,6 +11,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -190,13 +191,15 @@ pub fn list_recovery(recovery_dir: &Path) -> Vec<RecoveryEntry> {
     for e in rd.flatten() {
         let p = e.path();
         if p.extension().is_some_and(|x| x == "json")
-            && let Ok(bytes) = std::fs::read(&p)
+            && let Some(bytes) = read_sidecar(&p)
             && let Ok(info) = serde_json::from_slice::<RecoveryInfo>(&bytes)
             && sanitize(&info.key) == info.key
             && p.file_stem().is_some_and(|stem| *stem == *info.key)
         {
             let bundle = recovery_dir.join(format!("{}.pcraft", info.key));
-            if bundle.join(crate::store::MANIFEST).is_file() {
+            if std::fs::symlink_metadata(&bundle).is_ok_and(|m| m.is_dir())
+                && std::fs::symlink_metadata(bundle.join(crate::store::MANIFEST)).is_ok_and(|m| m.is_file())
+            {
                 out.push(RecoveryEntry { info, bundle });
             }
         } else if e.file_type().is_ok_and(|ft| ft.is_dir())
@@ -207,6 +210,27 @@ pub fn list_recovery(recovery_dir: &Path) -> Vec<RecoveryEntry> {
     }
     out.sort_by(|a, b| b.info.saved_at.cmp(&a.info.saved_at).then(a.info.key.cmp(&b.info.key)));
     out
+}
+
+fn read_sidecar(path: &Path) -> Option<Vec<u8>> {
+    const MAX_BYTES: u64 = 64 * 1024;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        std::fs::File::from(open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).ok()?)
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_BYTES).then_some(bytes)
 }
 
 /// A committed `<key>.pcraft` bundle (its manifest is written last) whose sidecar was never
@@ -236,6 +260,15 @@ pub fn discard_recovery(recovery_dir: &Path, entry: &RecoveryEntry) -> Result<()
     remove_entry(recovery_dir, &entry.info.key)
 }
 
+// Keep lock files in place so two processes always lock the same inode.
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_entry(dir: &Path, key: &str) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(format!("{key}.lock")))?;
+    lock.try_lock().map_err(std::io::Error::from)?;
+    Ok(lock)
+}
+
 /// The crash-recovery autosaves of one app session, keyed by document id (the `DocId` value).
 ///
 /// New documents save under `doc-<session>-<id>-<generation>`, with a `<session>` unique to this store: ids
@@ -252,6 +285,7 @@ pub struct RecoveryStore {
     adopted: HashMap<u64, String>,
     cleanup: Vec<JoinHandle<()>>,
     next_key: u64,
+    claims: Arc<Mutex<HashMap<String, std::fs::File>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -262,21 +296,47 @@ impl RecoveryStore {
         let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let session = format!("{t:x}_{:x}_{:x}", std::process::id(), STORES.fetch_add(1, Ordering::Relaxed));
         let dir = recovery_dir.into();
-        sweep_orphans(&dir, ORPHAN_AGE);
-        RecoveryStore { dir, session, savers: HashMap::new(), adopted: HashMap::new(), cleanup: Vec::new(), next_key: 0 }
+        RecoveryStore { dir, session, savers: HashMap::new(), adopted: HashMap::new(), cleanup: Vec::new(), next_key: 0, claims: Arc::default() }
+    }
+
+    /// Prepare background discovery. Claim available entries before another store can adopt them.
+    pub fn discovery(&self) -> impl FnMut() -> Vec<RecoveryEntry> + Send + 'static {
+        let dir = self.dir.clone();
+        let claims = self.claims.clone();
+        move || {
+            sweep_orphans(&dir, ORPHAN_AGE);
+            list_recovery(&dir)
+                .into_iter()
+                .filter(|entry| {
+                    let key = &entry.info.key;
+                    let Ok(lock) = lock_entry(&dir, key) else { return false };
+                    claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone(), lock);
+                    true
+                })
+                .collect()
+        }
     }
 
     /// Load every recoverable document, newest first, with the entry it came from. Nothing is
     /// deleted: [`adopt`](Self::adopt) each document the app opens. Entries that fail to load stay
     /// on disk untouched.
     pub fn recover(&self) -> Vec<(RecoveryEntry, Document)> {
-        list_recovery(&self.dir).into_iter().filter_map(|e| recover(&e).ok().map(|doc| (e, doc))).collect()
+        self.discovery()().into_iter().filter_map(|e| recover(&e).ok().map(|doc| (e, doc))).collect()
     }
 
     /// Document `doc_id` was opened from the recovery entry `key`: its autosaves now replace that
     /// entry, and [`discard`](Self::discard) removes it.
     pub fn adopt(&mut self, doc_id: u64, key: &str) {
-        self.adopted.insert(doc_id, sanitize(key));
+        let key = sanitize(key);
+        if self.adopted.values().any(|existing| existing == &key) || self.savers.values().any(|saver| saver.key == key) {
+            return;
+        }
+        let mut claims = self.claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !claims.contains_key(&key) {
+            let Ok(lock) = lock_entry(&self.dir, &key) else { return };
+            claims.insert(key.clone(), lock);
+        }
+        self.adopted.insert(doc_id, key);
     }
 
     /// Queue an autosave of `doc` (returns immediately; see [`Autosaver::request`]).
@@ -287,13 +347,21 @@ impl RecoveryStore {
     /// Queue a snapshot, reporting enqueue failures to the application.
     pub fn autosave_checked(&mut self, doc: &Arc<Document>, revision: u64, original_path: Option<String>) -> std::result::Result<(), String> {
         let id = doc.id.0;
-        let saver = self.savers.entry(id).or_insert_with(|| {
-            let key = self.adopted.get(&id).cloned().unwrap_or_else(|| {
-                self.next_key += 1;
-                format!("doc-{}-{id}-{}", self.session, self.next_key)
-            });
-            Autosaver::new(&self.dir, &key)
-        });
+        let saver = match self.savers.entry(id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let key = if let Some(key) = self.adopted.get(&id) {
+                    key.clone()
+                } else {
+                    self.next_key += 1;
+                    let key = format!("doc-{}-{id}-{}", self.session, self.next_key);
+                    let lock = lock_entry(&self.dir, &key).map_err(|e| e.to_string())?;
+                    self.claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone(), lock);
+                    key
+                };
+                entry.insert(Autosaver::new(&self.dir, &key))
+            }
+        };
         saver.request_checked(doc.clone(), revision, original_path, SaveOptions::default())
     }
 
@@ -306,36 +374,46 @@ impl RecoveryStore {
     /// Document `doc_id` was saved or closed: remove its recovery data, both its own autosaves
     /// and the entry it adopted.
     pub fn discard(&mut self, doc_id: u64) -> Result<()> {
-        let own = self.savers.remove(&doc_id).map_or(Ok(()), Autosaver::discard);
-        let adopted = self.adopted.remove(&doc_id).map_or(Ok(()), |key| remove_entry(&self.dir, &key));
+        let saver = self.savers.remove(&doc_id);
+        let adopted = self.adopted.remove(&doc_id);
+        let key = adopted.clone().or_else(|| saver.as_ref().map(|s| s.key.clone()));
+        let own = saver.map_or(Ok(()), Autosaver::discard);
+        let adopted = adopted.map_or(Ok(()), |key| remove_entry(&self.dir, &key));
+        if let Some(key) = key {
+            self.claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+        }
         own.and(adopted)
     }
 
     /// Queue removal off the rendering thread. A subsequent autosave uses a fresh bundle key.
     pub fn discard_background(&mut self, doc_id: u64) -> Result<()> {
-        let mut saver = self.savers.remove(&doc_id);
+        let saver = self.savers.remove(&doc_id);
         let adopted = self.adopted.remove(&doc_id);
         if saver.is_none() && adopted.is_none() {
             return Ok(());
         }
-        // Move only the thread handle into the closure: a failed spawn must not drop an
-        // Autosaver with a pending join on the caller's thread.
-        let worker = saver.as_mut().and_then(|s| {
-            s.tx.take();
-            s.handle.take()
-        });
+        let key = adopted.clone().or_else(|| saver.as_ref().map(|s| s.key.clone()));
+        let lock = key.and_then(|key| self.claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key));
         let dir = self.dir.clone();
-        self.cleanup.push(std::thread::Builder::new().name("autosave-cleanup".into()).spawn(move || {
-            if let Some(worker) = worker {
-                let _ = worker.join();
+        let work = Arc::new(Mutex::new(Some(move || {
+            let _lock = lock;
+            let own = saver.map_or(Ok(()), Autosaver::discard);
+            let adopted = adopted.map_or(Ok(()), |key| remove_entry(&dir, &key));
+            own.and(adopted)
+        })));
+        let pending = work.clone();
+        match std::thread::Builder::new().name("autosave-cleanup".into()).spawn(move || {
+            if let Some(cleanup) = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                let _ = cleanup();
             }
-            if let Some(saver) = saver {
-                let _ = saver.discard();
+        }) {
+            Ok(job) => self.cleanup.push(job),
+            Err(_) => {
+                if let Some(cleanup) = work.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                    return cleanup();
+                }
             }
-            if let Some(key) = adopted {
-                let _ = remove_entry(&dir, &key);
-            }
-        })?);
+        }
         Ok(())
     }
 }
@@ -367,7 +445,6 @@ const ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 *
 #[cfg(not(target_arch = "wasm32"))]
 fn sweep_orphans(recovery_dir: &Path, min_age: std::time::Duration) {
     let Ok(rd) = std::fs::read_dir(recovery_dir) else { return };
-    let mut bundles = Vec::new();
     for e in rd.flatten() {
         let Ok(ft) = e.file_type() else { continue };
         let path = e.path();
@@ -383,6 +460,7 @@ fn sweep_orphans(recovery_dir: &Path, min_age: std::time::Duration) {
         if key.is_empty() || sanitize(key) != key {
             continue;
         }
+        let Ok(_lock) = lock_entry(recovery_dir, key) else { continue };
         let parts = [path.clone(), path.join("tiles"), path.join("blobs")];
         let missing = |p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         if parts.iter().all(|p| untouched_for(p, min_age, true))
@@ -390,15 +468,17 @@ fn sweep_orphans(recovery_dir: &Path, min_age: std::time::Duration) {
             && missing(path.join(crate::store::MANIFEST))
         {
             let _ = std::fs::remove_dir_all(&path);
-        } else {
-            bundles.extend(parts);
+            continue;
         }
-    }
-    for dir in bundles {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            if e.file_type().is_ok_and(|ft| ft.is_file()) {
-                sweep_temp_file(&e.path(), min_age);
+        for dir in parts {
+            if crate::store::plain_directory_or_missing(&dir).is_err() {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|ft| ft.is_file()) {
+                    sweep_temp_file(&e.path(), min_age);
+                }
             }
         }
     }
@@ -461,6 +541,60 @@ mod tests {
         let err = g.as_ref().and_then(|r| r.as_ref().err()).expect("the failure is recorded");
         let msg = err.to_string();
         assert!(msg.contains("could not start"), "{msg}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn another_store_cannot_discover_or_discard_a_live_snapshot() {
+        use photocraft_doc::{ColorMode, SampleType, Size};
+        let dir = std::env::temp_dir().join(format!("pcraft-live-claim-{}", std::process::id()));
+        let mut first = RecoveryStore::new(&dir);
+        let doc = Arc::new(Document::new("live", Size::new(1, 1), ColorMode::Rgb, SampleType::U8));
+        first.autosave_checked(&doc, 1, None).unwrap();
+        let saver = first.savers.remove(&doc.id.0).unwrap();
+        assert!(saver.flush().unwrap().is_ok());
+        let entry = list_recovery(&dir).pop().unwrap();
+        let mut second = RecoveryStore::new(&dir);
+        assert!(second.discovery()().is_empty());
+        second.adopt(1, &entry.info.key);
+        second.discard(1).unwrap();
+        assert!(entry.bundle.exists());
+
+        drop(first);
+        assert_eq!(second.discovery()(), vec![entry.clone()]);
+        second.adopt(1, &entry.info.key);
+        second.discard(1).unwrap();
+        assert!(!entry.bundle.exists());
+        drop(second);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discovery_skips_oversized_and_nonregular_sidecars() {
+        let dir = std::env::temp_dir().join(format!("pcraft-sidecar-limits-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("directory.json")).unwrap();
+        let oversized = dir.join("oversized.json");
+        std::fs::File::create(&oversized).unwrap().set_len(65_537).unwrap();
+        assert!(read_sidecar(&dir.join("directory.json")).is_none());
+        assert!(read_sidecar(&oversized).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_does_not_traverse_symlinked_object_directories() {
+        let dir = std::env::temp_dir().join(format!("pcraft-symlink-sweep-{}", std::process::id()));
+        let external = dir.join("external");
+        let bundle = dir.join("doc.pcraft");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::create_dir(&bundle).unwrap();
+        let file = external.join(".data.0-1.pcsave.tmp");
+        std::fs::write(&file, b"keep").unwrap();
+        std::os::unix::fs::symlink(&external, bundle.join("tiles")).unwrap();
+        std::os::unix::fs::symlink(&external, bundle.join("blobs")).unwrap();
+        sweep_orphans(&dir, std::time::Duration::ZERO);
+        assert_eq!(std::fs::read(file).unwrap(), b"keep");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]

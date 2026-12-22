@@ -4,7 +4,7 @@ Every push to the `release` branch runs `.github/workflows/release.yml`. The wor
 signed installers for macOS, Windows, Linux and the web, plus a FreeBSD tarball, then creates
 or updates a **draft** GitHub Release named `PhotoCraft v<version>`. Nobody sees a draft until a
 maintainer publishes it. The Documentation workflow publishes the latest stable browser
-archive and the PSD fidelity report together with the book. Configure GitHub Pages to
+archive and the PSD fidelity report when available. Published release events use the tagged source for both the book and the report. Configure GitHub Pages to
 use GitHub Actions as its publishing source and allow the `github-pages` environment to
 deploy from `main` and published release tags.
 

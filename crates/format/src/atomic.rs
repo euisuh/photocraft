@@ -45,7 +45,7 @@ pub trait AtomicFs {
     /// Flush a directory entry change (Unix); a no-op elsewhere.
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
     /// Copy the destination's permissions onto the temporary file, so replacing a file keeps its
-    /// mode. Best effort.
+    /// mode. Return `NotFound` for a new destination.
     fn copy_permissions(&self, from: &Path, to: &Path) -> io::Result<()>;
 }
 
@@ -61,7 +61,7 @@ impl AtomicFs for RealFs {
         self.write_new_progress(tmp, bytes, &|_| {})
     }
     fn write_new_progress(&self, tmp: &Path, bytes: &[u8], progress: &dyn Fn(f32)) -> io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(tmp)?;
+        let mut f = private_temp_file(tmp)?;
         let mut written = 0usize;
         for chunk in bytes.chunks(WRITE_CHUNK) {
             f.write_all(chunk)?;
@@ -191,8 +191,11 @@ pub fn atomic_write_with_progress(fs: &dyn AtomicFs, retry: RenameRetry, path: &
     let tmp = tmp.ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, format!("{}: could not create a temporary file", dir.display())))?;
 
     // Keep the existing file's mode (e.g. 0600) instead of the process default.
-    if target.exists() {
-        let _ = fs.copy_permissions(&target, &tmp);
+    if let Err(e) = fs.copy_permissions(&target, &tmp)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        let _ = fs.remove(&tmp);
+        return Err(write_error(e, path, &dir));
     }
 
     if let Err(e) = retry_rename(retry, || fs.rename(&tmp, &target)) {
@@ -203,6 +206,17 @@ pub fn atomic_write_with_progress(fs: &dyn AtomicFs, retry: RenameRetry, path: &
     // the save as failed, so it is best effort.
     let _ = fs.sync_dir(&dir);
     Ok(())
+}
+
+pub(crate) fn private_temp_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 /// Run `rename`, retrying with backoff while it fails with `PermissionDenied` (see

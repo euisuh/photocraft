@@ -43,9 +43,9 @@ note = "release.yml:242-283 (freebsd job) + packaging/freebsd/package.sh; layout
 [[item]]
 id = "DIST-220-1"
 target = "Help > Check for Updates plus an opt-out periodic release-feed check on all desktops"
-status = "missing"
+status = "partial"
 issue = 220
-note = "No update check in crates"
+note = "Help opens the latest release in the browser. Background release-feed checks are pending"
 
 [[item]]
 id = "DIST-220-2"
@@ -57,9 +57,9 @@ note = "release.yml has { arch: arm64, target: aarch64-pc-windows-msvc } in the 
 [[item]]
 id = "DIST-220-3"
 target = "In-app bug report with reviewable diagnostics that opens a prefilled issue"
-status = "missing"
+status = "partial"
 issue = 220
-note = "No bug report dialog in crates"
+note = "Help opens a prefilled GitHub draft with version, platform and GPU details. Error text can be added after review"
 
 [[item]]
 id = "DIST-220-4"

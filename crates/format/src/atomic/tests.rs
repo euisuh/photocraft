@@ -38,6 +38,7 @@ struct Faulty {
     fail_write_after: Option<usize>,
     /// Fail every rename with this kind.
     fail_rename: Option<io::ErrorKind>,
+    fail_permissions: bool,
     /// Fail the first N renames with PermissionDenied (a transient lock), then succeed.
     locked_renames: Cell<u32>,
     renames: Cell<u32>,
@@ -70,6 +71,9 @@ impl AtomicFs for Faulty {
         RealFs.sync_dir(dir)
     }
     fn copy_permissions(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if self.fail_permissions {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected permission-copy failure"));
+        }
         RealFs.copy_permissions(from, to)
     }
 }
@@ -84,6 +88,34 @@ fn replaces_and_creates() {
     assert_eq!(std::fs::read(&p).unwrap(), b"first");
     atomic_write(&p, b"second, longer").unwrap();
     assert_eq!(std::fs::read(&p).unwrap(), b"second, longer");
+    assert_no_temp(&d.0);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_temp_is_private_and_replacement_keeps_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = TempDir::new("private");
+    let path = d.0.join("doc.psd");
+    std::fs::write(&path, ORIGINAL).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    atomic_write_progress(&path, b"new", &|_| {
+        let temp = std::fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| p != &path).unwrap();
+        assert_eq!(std::fs::metadata(temp).unwrap().permissions().mode() & 0o077, 0);
+    })
+    .unwrap();
+    assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o640);
+}
+
+#[test]
+fn permission_copy_failure_preserves_the_destination() {
+    let d = TempDir::new("permission-failure");
+    let path = d.0.join("doc.psd");
+    std::fs::write(&path, ORIGINAL).unwrap();
+    let fs = Faulty { fail_permissions: true, ..Default::default() };
+    assert_eq!(atomic_write_with(&fs, NO_RETRY, &path, b"replacement").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read(path).unwrap(), ORIGINAL);
+    assert_eq!(fs.renames.get(), 0);
     assert_no_temp(&d.0);
 }
 

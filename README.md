@@ -54,7 +54,6 @@
   <a href="#under-the-hood">Under the hood</a> ·
   <a href="#get-started">Get started</a> ·
   <a href="#downloads">Downloads</a> ·
-  <a href="https://storytold.github.io/photocraft/editor/"><b>Try it in your browser</b></a> ·
   <a href="#the-crafting-apps">Crafting Apps</a> ·
   <a href="https://discord.gg/artcraft">Discord</a>
 </p>
@@ -68,8 +67,8 @@
       The menus, shortcuts, panels and tools are where your hands expect them, from ⌘J to ⇧⌘D. If you know Photoshop, you already know PhotoCraft.
     </td>
     <td width="25%" valign="top">
-      <h3>⚡ Native and fast</h3>
-      A GPU compositor on wgpu (Metal, Vulkan, DX12, WebGPU), copy-on-write tiles and multithreaded filters. No Electron, no web view, no waiting.
+      <h3>⚡ Native editor</h3>
+      A GPU compositor on wgpu (Metal, Vulkan, DX12, WebGPU), copy-on-write tiles and multithreaded filters. See the <a href="docs/scorecard.md#performance">measured performance budgets and results</a>.
     </td>
     <td width="25%" valign="top">
       <h3>🗂️ Real PSD files</h3>
@@ -216,7 +215,7 @@ Every screenshot here is the real app at work on public-domain art, rendered off
 
 PhotoCraft's PSD support is a standalone crate written from Adobe's public specification and tested against a corpus of real-world files.
 
-- **Faithful round trips:** the [scorecard](docs/scorecard.md) records the round-trip floors, and the [PSD fidelity report](https://storytold.github.io/photocraft/psd-fidelity.html) shows per-file results against the Photoshop oracle corpus. Raw blocks, descriptors and extras retained for round trips travel with the document. A re-saved file is not byte-identical to its source: PhotoCraft rewrites image resources, layer records and the composite. Only the standalone `photocraft-psd` crate, parsing and writing a file without the document model, reproduces every parseable corpus file byte for byte (`crates/psd/tests/corpus.rs`).
+- **Faithful round trips:** the [scorecard](docs/scorecard.md) records the round-trip floors. See [how to generate the per-file PSD fidelity report](docs/development.md#psd-fidelity-report). Raw blocks, descriptors and extras retained for round trips travel with the document. A re-saved file is not byte-identical to its source: PhotoCraft rewrites image resources, layer records and the composite. Only the standalone `photocraft-psd` crate, parsing and writing a file without the document model, reproduces every parseable corpus file byte for byte (`crates/psd/tests/corpus.rs`).
 - **Pixels that match:** a composite oracle compares our render with Photoshop's own merged image, covering gradient interpolation (Classic, Perceptual and Linear), layer effects, shape strokes, clipping and fill opacity.
 - **Large documents:** PSB, 16 and 32-bit files, and CMYK and Lab documents open natively.
 
@@ -261,12 +260,24 @@ cargo run --release -p photocraft -- image.psd   # the desktop app
 cargo test --workspace                           # the test suite
 ```
 
+Use the standalone checker to verify lossless parsing and serialization of PSD or PSB files.
+
+```sh
+cargo run --release -p photocraft-psd --bin psd-check -- image.psd large.psb
+```
+
+The checker leaves inputs untouched and exits nonzero on parse or serialization errors or any byte difference.
+
 Japanese fonts for the UI and Type tool come from [craft-fonts](https://github.com/storytold/craft-fonts), an optional build input (desktop release builds always include it). Without it PhotoCraft uses your system's CJK fonts:
 
 ```sh
 git clone https://github.com/storytold/craft-fonts ../craft-fonts
 CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo run --release -p photocraft
 ```
+
+Help › Check for Updates opens the latest release. Help › Report an Issue opens a
+GitHub draft with the PhotoCraft version, OS and GPU adapter. Review the draft and add
+any relevant error text before submitting.
 
 New contributors and AI agents: start with [`AGENTS.md`](AGENTS.md), then [`docs/`](docs/).
 

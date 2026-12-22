@@ -67,6 +67,19 @@ fn settle(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
+fn wait_for_decode(app: &mut PhotocraftApp, ctx: &egui::Context, started: &mpsc::Receiver<()>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match started.try_recv() {
+            Ok(()) => return,
+            Err(mpsc::TryRecvError::Empty) => frame(app, ctx),
+            Err(e) => panic!("recovery decoder disconnected: {e}"),
+        }
+        assert!(Instant::now() < deadline, "recovery decoder did not start");
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn recovery_is_deferred_until_after_app_construction() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -93,8 +106,7 @@ fn recovery_keeps_frames_and_editing_live_and_adopts_the_admitted_document() {
     let mut app = PhotocraftApp::new(Session::new(), services);
     let ctx = egui::Context::default();
     assert!(app.session.documents().is_empty());
-    frame(&mut app, &ctx);
-    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    wait_for_decode(&mut app, &ctx, &started);
     assert!(app.session.has_jobs());
     assert!(log.lock().unwrap().is_empty());
     // Opening a copy while decoding exercises ID collision handling as well as focus retention.
@@ -136,8 +148,7 @@ fn cancelling_recovery_skips_the_queue_and_never_adopts_a_late_result() {
     let (services, log) = services(vec![pending, second]);
     let mut app = PhotocraftApp::new(Session::new(), services);
     let ctx = egui::Context::default();
-    frame(&mut app, &ctx);
-    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    wait_for_decode(&mut app, &ctx, &started);
     let job = app.session.jobs()[0].id;
     crate::jobs_ui::cancel(&mut app, job);
     frame(&mut app, &ctx);

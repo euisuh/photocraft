@@ -477,8 +477,11 @@ fn batch(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> R {
             (out_dir.join(format!("{stem}.{ext}")), ext)
         })
         .collect();
-    photocraft_engine::file_cmds::check_batch_destinations(inputs.iter().zip(&outputs).map(|(input, (target, _))| (input.as_path(), target.as_path())))
-        .map_err(|(_, error)| error)?;
+    photocraft_engine::file_cmds::check_batch_destinations(
+        inputs.iter().zip(&outputs).map(|(input, (target, _))| (input.as_path(), target.as_path())),
+        a.has("--in-place"),
+    )
+    .map_err(|(_, error)| error)?;
     for (input, (target, ext)) in inputs.iter().zip(outputs) {
         let target_text = target.to_string_lossy();
         let r = (|| -> Result<Vec<String>, String> {

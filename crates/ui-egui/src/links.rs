@@ -13,8 +13,37 @@ pub const GITHUB: &str = "https://github.com/storytold/photocraft";
 pub const ISSUES: &str = "https://github.com/storytold/photocraft/issues";
 
 /// Help-menu link commands: (id, url). Labels live in `menus::UI_COMMANDS`.
-pub const COMMANDS: &[(&str, &str)] =
-    &[("help.discord", DISCORD), ("help.website", APP_PAGE), ("help.artcraftWebsite", ARTCRAFT_WEBSITE), ("help.github", GITHUB), ("help.reportIssue", ISSUES)];
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("help.discord", DISCORD),
+    ("help.website", APP_PAGE),
+    ("help.artcraftWebsite", ARTCRAFT_WEBSITE),
+    ("help.github", GITHUB),
+    ("help.checkUpdates", "https://github.com/storytold/photocraft/releases/latest"),
+    ("help.reportIssue", "https://github.com/storytold/photocraft/issues/new?template=bug_report.md"),
+];
+
+/// Prefill only fixed system fields. Errors can contain private filenames and file paths.
+pub(crate) fn bug_report_url(app: &PhotocraftApp, url: &str) -> String {
+    use std::fmt::Write;
+    let gpu = &app.perf.gpu_info;
+    let body = format!(
+        "## Steps to reproduce\n\n## Expected and actual behavior\n\n## Environment\n\n- PhotoCraft {}\n- OS and architecture: {} {}\n- GPU adapter and backend: {} ({})\n\n## File or diagnostics\n\n",
+        photocraft_engine::build_info::long_version(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        gpu.adapter,
+        gpu.backend,
+    );
+    let mut result = format!("{url}&body=");
+    for byte in body.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            result.push(char::from(byte));
+        } else {
+            let _ = write!(result, "%{byte:02X}");
+        }
+    }
+    result
+}
 
 pub fn url_for(id: &str) -> Option<&'static str> {
     COMMANDS.iter().find(|c| c.0 == id).map(|c| c.1)
@@ -91,7 +120,8 @@ mod tests {
         // Every Help-menu link id reaches the service with its URL.
         for (id, url) in COMMANDS {
             crate::menus::invoke(&mut app, &ctx, id, json!({})).unwrap();
-            assert_eq!(opened.lock().unwrap().last().map(String::as_str), Some(*url), "{id}");
+            let expected = if *id == "help.reportIssue" { bug_report_url(&app, url) } else { url.to_string() };
+            assert_eq!(opened.lock().unwrap().last(), Some(&expected), "{id}");
         }
         // The direct open() helper (Discord button / start-page links) also uses it.
         open(&mut app, &ctx, DISCORD);
@@ -102,10 +132,37 @@ mod tests {
     fn help_menu_lists_links_then_separator_then_system_info_and_about() {
         let app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
         let help: Vec<String> = crate::menus::menu_items(&app).into_iter().filter(|i| i.path == ["Help"]).map(|i| i.id).collect();
-        assert_eq!(help, ["help.discord", "help.website", "help.artcraftWebsite", "help.github", "help.reportIssue", "---", "help.systemInfo", "help.about"]);
+        assert_eq!(
+            help,
+            [
+                "help.discord",
+                "help.website",
+                "help.artcraftWebsite",
+                "help.github",
+                "help.checkUpdates",
+                "help.reportIssue",
+                "---",
+                "help.systemInfo",
+                "help.about"
+            ]
+        );
         for (id, _) in COMMANDS {
             assert!(crate::menus::is_live(id) && crate::menus::is_enabled(&app, id), "{id}");
         }
+    }
+
+    #[test]
+    fn bug_report_prefills_encoded_system_fields_without_private_errors() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.perf.gpu_info.adapter = "GPU & Co".into();
+        app.perf.gpu_info.backend = "metal".into();
+        app.ui.status = "/private/document.psd".into();
+        app.ui.status_error = true;
+        let report = crate::menus::invoke(&mut app, &egui::Context::default(), "help.reportIssue", json!({})).unwrap();
+        let url = report["url"].as_str().unwrap();
+        assert!(url.contains("template=bug_report.md&body="));
+        assert!(url.contains("GPU%20%26%20Co%20%28metal%29"));
+        assert!(!url.contains("document.psd"));
     }
 
     #[test]

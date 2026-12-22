@@ -1052,7 +1052,8 @@ pub(crate) fn process_tree(inputs: &[BatchInput], output: &str, format: &str, sa
 fn process_outputs<'a>(outputs: impl IntoIterator<Item = (&'a str, String)>, save: SaveOpts, f: &dyn Fn(&mut Session) -> Result<()>) -> Value {
     let outputs: Vec<_> = outputs.into_iter().collect();
     #[cfg(not(target_arch = "wasm32"))]
-    if let Err((source, error)) = check_batch_destinations(outputs.iter().map(|(source, target)| (std::path::Path::new(source), std::path::Path::new(target))))
+    if let Err((source, error)) =
+        check_batch_destinations(outputs.iter().map(|(source, target)| (std::path::Path::new(source), std::path::Path::new(target))), false)
     {
         return json!({"files": [], "errors": [{"file": source.to_string_lossy(), "error": error}]});
     }
@@ -1086,19 +1087,31 @@ fn process_outputs<'a>(outputs: impl IntoIterator<Item = (&'a str, String)>, sav
 #[cfg(not(target_arch = "wasm32"))]
 pub fn check_batch_destinations<'a>(
     plan: impl Iterator<Item = (&'a std::path::Path, &'a std::path::Path)> + Clone,
+    in_place: bool,
 ) -> std::result::Result<(), (&'a std::path::Path, String)> {
+    #[cfg(unix)]
+    let identity = |path: &std::path::Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).map(|m| (m.dev(), m.ino()))
+    };
+    #[cfg(not(unix))]
+    let identity = |path: &std::path::Path| std::fs::canonicalize(path);
     let mut sources = std::collections::HashMap::new();
     for (index, (source, _)) in plan.clone().enumerate() {
-        if let Ok(path) = std::fs::canonicalize(source) {
-            let key = path.to_string_lossy().to_lowercase();
+        if let Ok(key) = identity(source) {
             sources.entry(key).and_modify(|owner| *owner = None).or_insert(Some(index));
         }
     }
     for (index, (source, target)) in plan.enumerate() {
-        if let Ok(path) = std::fs::canonicalize(target)
-            && sources.get(&path.to_string_lossy().to_lowercase()).is_some_and(|owner| *owner != Some(index))
+        if let Ok(key) = identity(target)
+            && let Some(owner) = sources.get(&key)
         {
-            return Err((source, format!("not written: {} would replace another input file", target.display())));
+            if *owner != Some(index) {
+                return Err((source, format!("not written: {} would replace another input file", target.display())));
+            }
+            if !in_place {
+                return Err((source, format!("not written: {} would replace its input file", target.display())));
+            }
         }
     }
     Ok(())

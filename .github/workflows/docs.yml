@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'release' && 'main' || github.sha }}
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Install mdBook
@@ -50,6 +50,7 @@ jobs:
         with:
           key: fidelity-site
       - name: Build PSD fidelity report
+        continue-on-error: true
         if: github.repository == 'storytold/photocraft' && github.event_name != 'pull_request'
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"
@@ -58,12 +59,14 @@ jobs:
         run: |
           cargo xtask corpus --photoshop
           cargo test --release --locked -p photocraft-io --features corpus --test corpus photoshop_oracle_corpus
-      - name: Stage the latest stable browser release
+      - name: Stage the browser release
+        continue-on-error: true
         if: github.repository == 'storytold/photocraft' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          tag=$(gh release view --json tagName --jq .tagName)
+          tag=${RELEASE_TAG:-$(gh release view --json tagName --jq .tagName)}
           version=${tag#v}
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           archive="photocraft-web-$version.zip"

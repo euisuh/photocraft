@@ -37,6 +37,7 @@ pub struct Runtime {
     /// Queued writes must not masquerade as durable snapshots.
     autosave_pending: HashMap<DocId, u64>,
     recovery_started: bool,
+    recovery_discovery: Option<(JobId, std::sync::mpsc::Receiver<Vec<crate::Recoverable>>)>,
     recovery_queue: VecDeque<crate::Recoverable>,
     recovery_pending: Option<(JobId, String)>,
     log_len: usize,
@@ -256,9 +257,27 @@ fn recovery(app: &mut PhotocraftApp) {
     if !app.prefs_rt.recovery_started {
         app.prefs_rt.recovery_started = true;
         if app.session.prefs().file_handling.recover_on_launch
-            && let Some(recover) = app.services.recover.as_mut()
+            && let Some(mut recover) = app.services.recover.take()
         {
-            app.prefs_rt.recovery_queue.extend(recover());
+            let (send, receive) = std::sync::mpsc::channel();
+            match app.session.start_job(
+                "file.recover",
+                json!({}),
+                "Finding recovery data",
+                false,
+                move |ctx| {
+                    ctx.check()?;
+                    Ok(recover())
+                },
+                move |_, entries| {
+                    let _ = send.send(entries);
+                    Ok(Value::Null)
+                },
+            ) {
+                Ok(Started::Job(id)) => app.prefs_rt.recovery_discovery = Some((id, receive)),
+                Ok(Started::Done(_)) => app.prefs_rt.recovery_queue.extend(receive.try_recv().unwrap_or_default()),
+                Err(e) => crate::notices::error(app, e.to_string()),
+            }
         }
     }
     start_next_recovery(app);
@@ -328,6 +347,17 @@ fn finish_recovery(app: &mut PhotocraftApp, key: &str, v: &Value) {
 /// Recovery uses the existing job polling/progress/cancel path. Its successful result adopts
 /// the original entry on the UI thread, using identity rather than a mutable tab position.
 pub(crate) fn on_recovery_event(app: &mut PhotocraftApp, e: &JobEvent) -> bool {
+    if app.prefs_rt.recovery_discovery.as_ref().is_some_and(|(job, _)| *job == e.id)
+        && let Some((_, receive)) = app.prefs_rt.recovery_discovery.take()
+    {
+        match &e.outcome {
+            JobOutcome::Done(_) => app.prefs_rt.recovery_queue.extend(receive.try_recv().unwrap_or_default()),
+            JobOutcome::Failed(err) => crate::notices::error(app, format!("{}: {err}", e.label)),
+            JobOutcome::Cancelled => {}
+        }
+        start_next_recovery(app);
+        return true;
+    }
     if !app.prefs_rt.recovery_pending.as_ref().is_some_and(|(job, _)| *job == e.id) {
         return false;
     }

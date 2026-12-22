@@ -396,7 +396,7 @@ pub type AutosaveResultsFn = Box<dyn FnMut() -> Vec<(u64, u64, Result<(), String
 pub type DiscardAutosaveFn = Box<dyn FnMut(u64)>;
 /// List recoverable documents without decoding them. Their data stays until the documents are
 /// saved or closed; the shell runs each entry's loader on a background worker.
-pub type RecoverFn = Box<dyn FnMut() -> Vec<Recoverable>>;
+pub type RecoverFn = Box<dyn FnMut() -> Vec<Recoverable> + Send>;
 /// Photoshop's own keyboard shortcut set on this machine, as (source path, `.kys` XML text):
 /// the newest install's live `Keyboard Shortcuts.psp` on the desktop, `None` without one.
 pub type PhotoshopShortcutsFn = Box<dyn FnMut() -> Option<(String, String)>>;

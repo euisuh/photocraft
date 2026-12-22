@@ -114,6 +114,10 @@ pub(crate) fn invoke_unguarded(app: &mut PhotocraftApp, ctx: &egui::Context, id:
     }
     // Help › Discord, website, GitHub, Report an Issue.
     if let Some(url) = crate::links::url_for(id) {
+        if id == "help.reportIssue" {
+            let url = crate::links::bug_report_url(app, url);
+            return Ok(crate::links::open(app, ctx, &url));
+        }
         return Ok(crate::links::open(app, ctx, url));
     }
     if id == "view.proofSetup.custom" {

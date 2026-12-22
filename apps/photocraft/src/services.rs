@@ -351,8 +351,9 @@ fn with_store<R>(store: &SharedRecovery, f: impl FnOnce(&mut RecoveryStore) -> R
 /// directory, so autosaves fail and nothing is recovered). Recovered documents keep their entries
 /// until a newer autosave replaces them or they're saved or closed (see [`RecoveryStore`]).
 fn recovery_services(dir: Option<PathBuf>) -> Services {
-    let recover_dir = dir.clone();
-    let store: SharedRecovery = Rc::new(RefCell::new(dir.map(RecoveryStore::new)));
+    let store = dir.map(RecoveryStore::new);
+    let mut discover = store.as_ref().map(RecoveryStore::discovery);
+    let store: SharedRecovery = Rc::new(RefCell::new(store));
     let (s1, s2, s4) = (store.clone(), store.clone(), store.clone());
     Services {
         autosave: Some(Box::new(move |doc: &Arc<Document>, revision: u64, path: Option<&str>| {
@@ -363,8 +364,9 @@ fn recovery_services(dir: Option<PathBuf>) -> Services {
             let _ = with_store(&s2, |s| s.discard_background(id));
         })),
         recover: Some(Box::new(move || {
-            let Some(dir) = recover_dir.as_ref() else { return Vec::new() };
-            photocraft_format::list_recovery(dir)
+            discover
+                .as_mut()
+                .map_or_else(Vec::new, |discover| discover())
                 .into_iter()
                 .map(|e| Recoverable {
                     key: e.info.key.clone(),
@@ -917,6 +919,18 @@ mod tests {
         app
     }
 
+    fn wait_for_recovery_count(dir: &Path, count: usize) -> Vec<photocraft_format::RecoveryEntry> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let entries = list_recovery(dir);
+            if entries.len() == count {
+                return entries;
+            }
+            assert!(std::time::Instant::now() < deadline, "recovery cleanup did not reach {count} entries");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// The first pixel of each open document, and whether it's unsaved.
     fn open_docs(app: &PhotocraftApp) -> Vec<([f32; 4], bool)> {
         app.session.documents().iter().map(|d| (photocraft_compose::flatten(&d.doc).px.first().copied().unwrap_or_default(), d.is_dirty())).collect()
@@ -978,13 +992,13 @@ mod tests {
         let st = app.session.active_mut().unwrap();
         st.saved_revision = st.revision;
         prefs_ui::tick(&mut app, &ctx);
-        let left = list_recovery(&dir);
+        let left = wait_for_recovery_count(&dir, 1);
         assert_eq!(left.len(), 1);
         assert_eq!(photocraft_compose::flatten(&photocraft_format::recover(&left[0]).unwrap()).px.first().copied(), Some(GREEN));
         let green = index_of(&app, GREEN);
         app.run("file.close", json!({"document": green})).unwrap();
         prefs_ui::tick(&mut app, &ctx);
-        assert!(list_recovery(&dir).is_empty());
+        assert!(wait_for_recovery_count(&dir, 0).is_empty());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

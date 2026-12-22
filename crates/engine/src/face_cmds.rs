@@ -30,12 +30,11 @@ pub fn faces_in(doc: &Document, active: Option<LayerId>, all_layers: bool, min_s
     if !faces::AVAILABLE {
         return Err(EngineError::Other(UNAVAILABLE.into()));
     }
-    // Limit source work as well as the detector buffer. Layer effects can require work outside
-    // the requested render band, so reject oversized canvases before invoking the compositor.
-    const MAX_SOURCE_PIXELS: u64 = 36_000_000;
-    const MAX_SOURCE_SIDE: u32 = 8192;
-    if doc.size.area() > MAX_SOURCE_PIXELS || doc.size.width.max(doc.size.height) > MAX_SOURCE_SIDE {
-        return Err(EngineError::Other(format!("face detection supports up to {MAX_SOURCE_PIXELS} canvas pixels and {MAX_SOURCE_SIDE} pixels per side")));
+    // The composite reducer still visits the source canvas. Bound that work without rejecting
+    // high-resolution photos or imposing a separate limit on panorama width.
+    const MAX_SOURCE_PIXELS: u64 = 256_000_000;
+    if doc.size.area() > MAX_SOURCE_PIXELS {
+        return Err(EngineError::Other(format!("face detection supports up to {MAX_SOURCE_PIXELS} canvas pixels")));
     }
     let area = doc.bounds();
     let step = area.width().max(area.height()).div_ceil(faces::MAX_SIDE as u32).max(1);
@@ -112,6 +111,15 @@ mod tests {
     use serde_json::json;
 
     use crate::Session;
+
+    #[test]
+    fn detect_faces_accepts_a_61_megapixel_document() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 9536, "height": 6400, "background": "transparent"})).unwrap();
+        for all in [false, true] {
+            assert_eq!(s.execute("image.detectFaces", json!({"sampleAllLayers": all})).unwrap(), json!({"faces": []}));
+        }
+    }
 
     #[test]
     fn detect_faces_reports_no_faces_on_a_plain_image_and_validates_params() {

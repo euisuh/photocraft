@@ -188,7 +188,7 @@ cargo run -p photocraft-cli -- batch --actions actions.json --in photos/ --out d
 cargo run -p photocraft-cli -- commands --filter blur                    # the command registry
 ```
 
-`actions.json` holds the steps of a recorded action: `[["<id>", {…}], …]`, `[{"command": "<id>", "params": {…}}, …]` or bare ids, as a list or wrapped in `{"actions": …}` or `{"steps": …}`; a droplet file works too. It can also be an Actions set (the Actions panel's `actions.json`, `{"actions": [{"name": …, "steps": […]}, …]}`): `--action <name>` picks the action to play (optional when the set holds one), and the whole set is loaded for each file, so a step that plays another action of the set works. `batch` refuses an `--out` folder that is the `--in` folder, since the results would replace the originals, unless `--in-place` is given. `run` prints one JSON line per command result.
+`actions.json` holds the steps of a recorded action: `[["<id>", {…}], …]`, `[{"command": "<id>", "params": {…}}, …]` or bare ids, as a list or wrapped in `{"actions": …}` or `{"steps": …}`; a droplet file works too. It can also be an Actions set (the Actions panel's `actions.json`, `{"actions": [{"name": …, "steps": […]}, …]}`): `--action <name>` picks the action to play (optional when the set holds one), and the whole set is loaded for each file, so a step that plays another action of the set works. `batch` preflights destinations, including file aliases. Use `--in-place` to allow a result to replace its own input. Replacing another input always fails. `run` prints one JSON line per command result.
 
 ## Native format (.pcraft)
 
@@ -594,6 +594,10 @@ without an output requires `dryRun: true`. Remembered print settings omit `outpu
 files are automatically removed on Windows; CUPS needs none.
 
 ### PSD fidelity report
+
+Use `cargo run --release -p photocraft-psd --bin psd-check -- file.psd` to check the
+standalone parser and writer on your own files. The checker reports the first differing byte
+and both lengths when a round trip differs.
 
 Generate the nightly site's per-file PhotoCraft results locally with the pinned Photoshop corpus.
 

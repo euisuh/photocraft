@@ -238,7 +238,9 @@ impl Fetch for LoadFetch<'_> {
         let z = self.src.get(&path, self.opts.max_blob_bytes)?;
         // Blob length is not in the manifest; the frame header bounds it and
         // we cap at max_blob_bytes.
-        let data = decompress_bounded(&z, self.opts.max_blob_bytes, None, &path)?;
+        let remaining = self.opts.max_total_bytes.saturating_sub(self.total);
+        let limit = self.opts.max_blob_bytes.min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let data = decompress_bounded(&z, limit, None, &path)?;
         self.account(data.len())?;
         if hash_bytes(&data) != hash {
             return Err(FormatError::corrupt(format!("{path}: content does not match its hash")));
@@ -415,8 +417,8 @@ enum Object {
 }
 
 impl Object {
-    fn check_compressed_size(&self, size: usize) -> Result<()> {
-        if matches!(self, Self::Blob(_)) && size > LoadOptions::default().max_blob_bytes {
+    fn check_compressed_size(&self, size: usize, limits: &LoadOptions) -> Result<()> {
+        if matches!(self, Self::Blob(_)) && size > limits.max_blob_bytes {
             return Err(FormatError::LimitExceeded("compressed blob exceeds the bundle load limit".into()));
         }
         Ok(())
@@ -481,7 +483,7 @@ fn plain_file_or_missing(path: &Path) -> Result<()> {
     }
 }
 
-fn plain_directory_or_missing(path: &Path) -> Result<()> {
+pub(crate) fn plain_directory_or_missing(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(FormatError::Io(std::io::Error::new(
@@ -538,7 +540,7 @@ fn write_bundle_file(root: &Path, path: &Path, data: &[u8]) -> Result<()> {
     let mut temporary = None;
     for _ in 0..8 {
         let candidate = parent.join(crate::atomic::temp_name(&name.to_string_lossy()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match crate::atomic::private_temp_file(&candidate) {
             Ok(file) => {
                 temporary = Some((candidate, file));
                 break;
@@ -560,9 +562,10 @@ fn write_bundle_file(root: &Path, path: &Path, data: &[u8]) -> Result<()> {
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        // Preserve the existing mode where possible, as the generic atomic writer does.
-        if let Ok(permissions) = std::fs::metadata(path).map(|m| m.permissions()) {
-            let _ = std::fs::set_permissions(&tmp, permissions);
+        match std::fs::metadata(path) {
+            Ok(metadata) => std::fs::set_permissions(&tmp, metadata.permissions())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         // Recheck the parent and target just before publishing. rename replaces a symlink
         // itself, never its referent, even if one appears after this check.
@@ -658,7 +661,7 @@ impl BundleGc {
     }
 }
 
-fn existing_object_is_valid(path: &Path, object: &Object, what: &str) -> Result<(bool, Option<FileSignature>)> {
+fn existing_object_is_valid(path: &Path, object: &Object, what: &str, limits: &LoadOptions) -> Result<(bool, Option<FileSignature>)> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, None)),
@@ -676,7 +679,7 @@ fn existing_object_is_valid(path: &Path, object: &Object, what: &str) -> Result<
     // zstd framing overhead while keeping damaged files bounded when inspected.
     let max_compressed_len = expected_len.saturating_add(expected_len / 8).saturating_add(4096);
     let max_compressed_len_u64 = u64::try_from(max_compressed_len).unwrap_or(u64::MAX);
-    if metadata.len() > max_compressed_len_u64 || object.check_compressed_size(metadata.len() as usize).is_err() {
+    if metadata.len() > max_compressed_len_u64 || object.check_compressed_size(metadata.len() as usize, limits).is_err() {
         return Ok((false, None));
     }
 
@@ -802,7 +805,8 @@ impl PcraftWriter {
 
     /// Save as a ZIP bundle in memory.
     pub fn save_zip(&mut self, doc: &Document, opts: &SaveOptions) -> Result<(Vec<u8>, SaveStats)> {
-        let p = self.prepare(doc, opts, &LoadOptions::default())?;
+        let limits = LoadOptions::default();
+        let p = self.prepare(doc, opts, &limits)?;
         let mut stats = p.stats;
         let mut z = ZipWriter::new();
         z.add(MANIFEST, &p.manifest)?;
@@ -829,7 +833,7 @@ impl PcraftWriter {
                     fresh.remove(path).unwrap_or_else(|| Arc::new(obj.compressed()))
                 }
             };
-            obj.check_compressed_size(data.len())?;
+            obj.check_compressed_size(data.len(), &limits)?;
             z.add(path, &data)?;
             next.insert(path.clone(), data);
         }
@@ -849,7 +853,8 @@ impl PcraftWriter {
         for path in [MANIFEST, THUMB, COMPOSITE] {
             validate_bundle_file(dir, &dir.join(path))?;
         }
-        let p = self.prepare(doc, opts, &LoadOptions::default())?;
+        let limits = LoadOptions::default();
+        let p = self.prepare(doc, opts, &limits)?;
         let mut stats = p.stats;
         if self.verified_directory.as_ref().is_none_or(|cache| cache.directory != canonical_dir) {
             self.verified_directory = Some(DirectoryVerificationCache { directory: canonical_dir.clone(), ..Default::default() });
@@ -879,7 +884,7 @@ impl PcraftWriter {
                 continue;
             }
             if existing.contains(path) {
-                let (valid, signature) = existing_object_is_valid(&object_path, obj, path)?;
+                let (valid, signature) = existing_object_is_valid(&object_path, obj, path, &limits)?;
                 if valid {
                     if let Some(signature) = signature
                         && let Some(cache) = &mut self.verified_directory
@@ -897,7 +902,7 @@ impl PcraftWriter {
                 Object::Blob(_) => stats.blobs_written += 1,
             }
             let compressed = obj.compressed();
-            obj.check_compressed_size(compressed.len())?;
+            obj.check_compressed_size(compressed.len(), &limits)?;
             write_bundle_file(dir, &object_path, &compressed)?;
             let written = path_signature(&object_path)?;
             if let Some(cache) = &mut self.verified_directory {
@@ -979,6 +984,26 @@ impl PcraftWriter {
             Ok(stats)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn blob_decode_uses_remaining_aggregate_budget() {
+    struct BlobSource(Vec<u8>);
+
+    impl ByteSource for BlobSource {
+        fn get(&self, _: &str, _: usize) -> Result<Vec<u8>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let bytes = vec![0; 1024];
+    let source = BlobSource(compress(&bytes));
+    let mut fetch = LoadFetch { src: &source, opts: LoadOptions { max_total_bytes: 10, ..LoadOptions::default() }, total: 6, blobs: HashMap::new() };
+    let err = fetch.blob(&hash_bytes(&bytes)).unwrap_err();
+    assert!(matches!(err, FormatError::LimitExceeded(message) if message.contains("exceeds 4 bytes")));
+    assert_eq!(fetch.total, 6);
+    assert!(fetch.blobs.is_empty());
 }
 
 #[cfg(all(test, unix))]

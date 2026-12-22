@@ -554,6 +554,17 @@ fn batch_refuses_to_write_over_its_inputs() {
             assert_eq!(snapshot(), before, "--out {} {extra:?} changed the originals", out.display());
         }
     }
+    #[cfg(unix)]
+    {
+        let alias = d.join("alias");
+        std::fs::create_dir(&alias).unwrap();
+        std::os::unix::fs::symlink(input.join("a.png"), alias.join("a.png")).unwrap();
+        let o = batch(&alias, &[]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("would replace its input file"));
+        assert_eq!(snapshot(), before);
+        assert!(!alias.join("a.tif").exists(), "preflight ran before writing any result");
+    }
     // A separate folder runs as before, leaving the originals alone.
     let (out, _) = ok(bin().current_dir(&d).args(["batch", "--actions"]).arg(&actions).args(["--in", "in", "--out", "out"]));
     assert!(out.contains("2 succeeded, 0 failed"), "{out}");
