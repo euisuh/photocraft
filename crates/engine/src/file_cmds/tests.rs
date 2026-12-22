@@ -1248,3 +1248,16 @@ fn batch_naming_rejects_outputs_that_replace_inputs_before_processing() {
     assert_eq!(std::fs::read(&first).unwrap(), before[0]);
     assert_eq!(std::fs::read(&second).unwrap(), before[1]);
 }
+
+#[test]
+fn unnamed_batch_rejects_a_conversion_that_overwrites_another_input() {
+    let dir = tmp("conversion-input-alias");
+    let bmp = png(&dir, "a.bmp", 8, 8, "#ff0000");
+    let png = png(&dir, "a.png", 8, 8, "#0000ff");
+    let originals = [&bmp, &png].map(|file| std::fs::read(file).unwrap());
+    let mut s = Session::new();
+    let result = s.execute("file.automate.batch", json!({"input": [bmp, png], "output": dir, "steps": [], "format": "png"})).unwrap();
+    assert_eq!(result["files"], json!([]));
+    assert!(result["errors"][0]["error"].as_str().unwrap().contains("another input file"));
+    assert_eq!([&bmp, &png].map(|file| std::fs::read(file).unwrap()), originals);
+}

@@ -207,7 +207,9 @@ impl<'a> ZipReader<'a> {
             .checked_add(e.compressed)
             .and_then(|end| self.bytes.get(e.data_offset..end))
             .ok_or_else(|| FormatError::corrupt(format!("zip entry `{}` out of range", e.name)))?;
+        let wrong_size = || FormatError::corrupt(format!("zip entry `{}` has wrong size", e.name));
         let data = match e.method {
+            0 if raw.len() != e.uncompressed => return Err(wrong_size()),
             0 => raw.to_vec(),
             8 => {
                 // The uncompressed length comes from an untrusted ZIP header: a
@@ -215,7 +217,7 @@ impl<'a> ZipReader<'a> {
                 // preallocation is capped (DEFLATE expands at most ~1032x).
                 let mut out = Vec::with_capacity(e.uncompressed.min(raw.len().saturating_mul(1032)).min(64 << 20));
                 flate2::read::DeflateDecoder::new(raw)
-                    .take((max as u64).saturating_add(1))
+                    .take((e.uncompressed as u64).saturating_add(1))
                     .read_to_end(&mut out)
                     .map_err(|err| FormatError::corrupt(format!("zip entry `{}`: {err}", e.name)))?;
                 out
@@ -224,8 +226,8 @@ impl<'a> ZipReader<'a> {
                 return Err(FormatError::Unsupported(format!("zip compression method {m} for `{}`", e.name)));
             }
         };
-        if data.len() != e.uncompressed || data.len() > max {
-            return Err(FormatError::corrupt(format!("zip entry `{}` has wrong size", e.name)));
+        if data.len() != e.uncompressed {
+            return Err(wrong_size());
         }
         if crc32(&data) != e.crc {
             return Err(FormatError::corrupt(format!("zip entry `{}` failed its CRC check", e.name)));
@@ -246,6 +248,17 @@ mod tests {
     #[test]
     fn crc_known_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn stored_entry_rejects_a_forged_declared_size() {
+        let mut writer = ZipWriter::new();
+        writer.add("stored", &[1, 2, 3, 4]).unwrap();
+        let bytes = writer.finish().unwrap();
+        let archive = ZipReader::new(&bytes).unwrap();
+        let mut entry = archive.find("stored").unwrap().clone();
+        entry.uncompressed = 1;
+        assert!(matches!(archive.read(&entry, 1), Err(FormatError::Corrupt(_))));
     }
 
     #[test]

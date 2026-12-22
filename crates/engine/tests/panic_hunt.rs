@@ -117,3 +117,17 @@ fn contained_panics_count_and_graceful_errors_do_not() {
     });
     assert_eq!(graceful, Some(true));
 }
+
+/// Exercise face scanning with adversarial parameters at the maximum supported document size.
+#[test]
+fn face_detection_on_a_huge_sparse_canvas_is_bounded() {
+    let result = run_watched(|| {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 300000, "height": 300000, "background": "transparent"})).unwrap();
+        for params in [json!({}), json!({"sampleAllLayers": false}), json!({"minScore": 0}), json!({"minScore": -1})] {
+            let error = s.execute("image.detectFaces", params).unwrap_err();
+            assert!(error.to_string().contains("canvas pixels") || error.to_string().contains("minScore"), "{error}");
+        }
+    });
+    assert_eq!(result, Some(true));
+}

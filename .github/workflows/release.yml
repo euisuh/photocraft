@@ -41,3 +41,30 @@ jobs:
       AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
       AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
       AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+
+  release-metadata:
+    needs: release
+    if: github.ref == 'refs/heads/release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Update draft notes and attach package manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          version=${VERSION:-$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          tag="v$version"
+          [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]
+          previous=$(gh release list --limit 1 --exclude-drafts --exclude-pre-releases --json tagName --jq 'first.tagName // ""')
+          stage=$(mktemp -d)
+          gh release download "$tag" --pattern SHA256SUMS.txt --dir "$stage"
+          python3 packaging/release-metadata.py "$version" "$stage/SHA256SUMS.txt" "$stage" --previous "$previous"
+          gh release upload "$tag" "$stage/photocraft.rb" "$stage/Storytold.PhotoCraft.yaml" --clobber
+          gh release edit "$tag" --notes-file "$stage/notes.md"

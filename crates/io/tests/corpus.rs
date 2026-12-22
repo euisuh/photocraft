@@ -272,7 +272,7 @@ enum Outcome {
 
 /// Oracle + round trip for one file. Returns the oracle outcome and whether the export round trip
 /// rendered the same (`None` when it could not run).
-fn check_file(name: &str, bytes: &[u8]) -> (Outcome, Option<f32>) {
+fn check_file(name: &str, bytes: &[u8], metrics: &mut Option<(&'static str, f32, f32)>) -> (Outcome, Option<f32>) {
     let known_bad = KNOWN_BAD.iter().any(|(f, _)| name.ends_with(f));
     let file = match PsdFile::from_bytes(bytes) {
         Ok(f) => f,
@@ -331,6 +331,7 @@ fn check_file(name: &str, bytes: &[u8]) -> (Outcome, Option<f32>) {
         let notes: Vec<&str> = imp.warnings.iter().map(String::as_str).take(2).collect();
         return match thumbnail_oracle(&file, &ours) {
             Some((mean, frac)) => {
+                *metrics = Some(("Thumbnail mean", mean, 100.0 * frac));
                 let ok = mean <= THUMB_MEAN_TOL && frac <= THUMB_BAD_FRAC;
                 let status = if ok { "PASS (thumbnail)" } else { "DIFF (thumbnail)" };
                 eprintln!("{name:<60} {layers:>6} {mean:>9.4} {:>7.2}%  {status} {}", 100.0 * frac, notes.join(" | "));
@@ -356,6 +357,7 @@ fn check_file(name: &str, bytes: &[u8]) -> (Outcome, Option<f32>) {
     let m = common::max_diff(&ours, &merged);
     let bad = ours.iter().zip(&merged).filter(|(a, b)| (0..4).any(|c| (a[c] * a[3] - b[c] * b[3]).abs() > PASS_TOL)).count();
     let pct = 100.0 * bad as f32 / ours.len().max(1) as f32;
+    *metrics = Some(("Merged maximum", m, pct));
     let (outcome, status) = if m <= PASS_TOL {
         (Outcome::Pass, "PASS")
     } else if dissolve_matches(doc, &ours, &merged) {
@@ -376,6 +378,8 @@ fn check_file(name: &str, bytes: &[u8]) -> (Outcome, Option<f32>) {
 fn run_oracle(src: &Source) {
     let root = locate(src);
     let files = files_in(&root);
+    let report_path = (src.dir == PHOTOSHOP.dir).then(|| std::env::var_os("PHOTOCRAFT_FIDELITY_REPORT")).flatten();
+    let mut report = report_path.as_ref().map(|_| String::new());
     BLOCK_ERRORS.with(|b| b.borrow_mut().clear());
     let mut groups: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
     let (mut pass, mut thumb_pass, mut diff, mut skipped, mut errors) = (0, 0, 0, 0, 0);
@@ -384,7 +388,8 @@ fn run_oracle(src: &Source) {
     for p in &files {
         let name = p.strip_prefix(&root).unwrap_or(p).display().to_string();
         let bytes = std::fs::read(p).unwrap_or_default();
-        let (outcome, rt) = match catch_unwind(AssertUnwindSafe(|| check_file(&name, &bytes))) {
+        let mut metrics = None;
+        let (outcome, rt) = match catch_unwind(AssertUnwindSafe(|| check_file(&name, &bytes, &mut metrics))) {
             Ok(r) => r,
             Err(e) => {
                 let msg = panic_message(e.as_ref());
@@ -393,7 +398,20 @@ fn run_oracle(src: &Source) {
                 continue;
             }
         };
-        let g = groups.entry(group_of(&name, src.group_depth)).or_default();
+        let group = group_of(&name, src.group_depth);
+        if let Some(report) = &mut report {
+            use std::fmt::Write as _;
+            let status = match outcome {
+                Outcome::Pass | Outcome::ThumbPass => "Pass",
+                Outcome::Diff => "Differs",
+                Outcome::Skip => "Skipped",
+                Outcome::Error => "Error",
+            };
+            let (metric, error, bad) = metrics.map_or_else(|| ("", String::new(), String::new()), |(m, e, b)| (m, format!("{e:.6}"), format!("{b:.2}")));
+            writeln!(report, "<tr><td>{}</td><td>{}</td><td>{status}</td><td>{metric}</td><td>{error}</td><td>{bad}</td></tr>", html(&group), html(&name))
+                .unwrap();
+        }
+        let g = groups.entry(group).or_default();
         g.1 += 1;
         if matches!(outcome, Outcome::Pass | Outcome::ThumbPass) {
             g.0 += 1;
@@ -434,6 +452,26 @@ fn run_oracle(src: &Source) {
     assert!(block_errors.is_empty(), "{label}: exported tagged blocks fail the strict re-parse (#200): {block_errors:?}");
     assert!(pass >= src.pass_floor, "{label}: oracle pass count {pass} fell below the floor {}", src.pass_floor);
     assert!(rt_same >= src.roundtrip_floor, "{label}: export round trip {rt_same} fell below the floor {}: {rt_diff:?}", src.roundtrip_floor);
+    if let (Some(path), Some(rows)) = (report_path, report) {
+        std::fs::write(path, format!(
+            "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">
+<title>PhotoCraft PSD fidelity</title><h1>PhotoCraft PSD fidelity</h1>
+<p>{pass} of {} Photoshop oracle files pass.</p>
+<p>Compared with the embedded Photoshop composite or thumbnail using the <a href=\"https://github.com/storytold/photocraft/blob/main/crates/io/tests/corpus.rs\">corpus test metrics</a>.
+Errors are in normalized pixel units; the bad-pixel threshold is 2/255 for merged composites and 24/255 for thumbnails.</p>
+<table><thead><tr><th>Group</th><th>File</th><th>Result</th><th>Error metric</th><th>Error</th><th>Bad pixels (%)</th></tr></thead><tbody>{rows}</tbody></table></html>",
+            files.len()
+        )).unwrap();
+    }
+}
+
+fn html(value: &str) -> String {
+    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+#[test]
+fn report_escapes_corpus_names() {
+    assert_eq!(html("<a href=\"x&y\">"), "&lt;a href=&quot;x&amp;y&quot;&gt;");
 }
 
 /// Deterministic xorshift for the mutation sweep.

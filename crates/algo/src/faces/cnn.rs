@@ -207,7 +207,7 @@ fn candidates(feat: &Blob, l: &[Layer], heads: [usize; 4], stride: f32, out: &mu
         for c in 0..feat.cols {
             let i = r * feat.cols + c;
             let score = (sigmoid(cls.data[i]) * sigmoid(obj.data[i])).sqrt();
-            if score < 0.2 {
+            if !score.is_finite() || score < 0.2 {
                 continue;
             }
             let (px, py) = (c as f32 * stride, r as f32 * stride);
@@ -219,17 +219,23 @@ fn candidates(feat: &Blob, l: &[Layer], heads: [usize; 4], stride: f32, out: &mu
             for (n, lm) in landmarks.iter_mut().enumerate() {
                 *lm = [k[2 * n] * stride + px, k[2 * n + 1] * stride + py];
             }
-            out.push(Face { score, rect: [cx - bw / 2.0, cy - bh / 2.0, bw, bh], landmarks });
+            let rect = [cx - bw / 2.0, cy - bh / 2.0, bw, bh];
+            if rect.iter().chain(landmarks.iter().flatten()).all(|v| v.is_finite()) {
+                out.push(Face { score, rect, landmarks });
+            }
         }
     }
     Some(())
 }
 
 fn iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
+    let a = a.map(f64::from);
+    let b = b.map(f64::from);
     let w = ((a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0])).max(0.0);
     let h = ((a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1])).max(0.0);
     let i = w * h;
-    if i <= 0.0 { 0.0 } else { i / (a[2] * a[3] + b[2] * b[3] - i) }
+    let union = a[2] * a[3] + b[2] * b[3] - i;
+    if union <= 0.0 { 0.0 } else { (i / union) as f32 }
 }
 
 /// The heads (cls, reg, obj, kps: their first layer) of the stride 8, 16 and 32 levels.
@@ -250,12 +256,13 @@ fn features(bgr: &[[f32; 3]], w: usize, h: usize, l: &[Layer]) -> Option<[Blob; 
 }
 
 pub(super) fn network(bgr: &[[f32; 3]], w: usize, h: usize) -> Option<Vec<Face>> {
-    let l = parse(WEIGHTS)?;
-    let levels = features(bgr, w, h, &l)?;
+    static MODEL: std::sync::OnceLock<Option<Vec<Layer>>> = std::sync::OnceLock::new();
+    let l = MODEL.get_or_init(|| parse(WEIGHTS)).as_ref()?;
+    let levels = features(bgr, w, h, l)?;
     let mut faces = Vec::new();
     // Heads (cls, reg, obj, kps) per level, as in the library's model.
     for ((feat, heads), stride) in levels.iter().zip(HEADS).zip([8.0, 16.0, 32.0]) {
-        candidates(feat, &l, heads, stride, &mut faces)?;
+        candidates(feat, l, heads, stride, &mut faces)?;
     }
     faces.sort_by(|a, b| b.score.total_cmp(&a.score));
     faces.truncate(TOP_K);
@@ -310,6 +317,13 @@ mod tests {
         for (g, r) in got.iter().zip(reference) {
             assert!((g - r).abs() <= 0.01 * r.abs().max(10.0), "{got:?}");
         }
+    }
+
+    #[test]
+    fn degenerate_boxes_do_not_overlap() {
+        assert_eq!(iou(&[0.0; 4], &[0.0; 4]), 0.0);
+        let large = [0.0, 0.0, f32::MAX, f32::MAX];
+        assert_eq!(iou(&large, &large), 1.0);
     }
 
     #[test]

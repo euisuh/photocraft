@@ -304,6 +304,7 @@ pub struct SaveStats {
 struct Collect<'c> {
     tiles: BTreeMap<Hash, (Arc<Tile>, SampleType)>,
     blobs: BTreeMap<Hash, Arc<Vec<u8>>>,
+    tile_sizes: HashMap<(Hash, SampleType), usize>,
     hash_cache: Option<&'c mut HashMap<usize, (Weak<Tile>, Hash)>>,
 }
 
@@ -315,6 +316,7 @@ impl Sink for Collect<'_> {
             && w.upgrade().is_some_and(|t| Arc::ptr_eq(&t, tile))
         {
             let h = h.clone();
+            self.tile_sizes.insert((h.clone(), format.sample), tile.bytes().len());
             self.tiles.entry(h.clone()).or_insert_with(|| (tile.clone(), format.sample));
             return h;
         }
@@ -322,6 +324,7 @@ impl Sink for Collect<'_> {
         if let Some(cache) = self.hash_cache.as_deref_mut() {
             cache.insert(key, (Arc::downgrade(tile), h.clone()));
         }
+        self.tile_sizes.insert((h.clone(), format.sample), tile.bytes().len());
         self.tiles.entry(h.clone()).or_insert_with(|| (tile.clone(), format.sample));
         h
     }
@@ -412,6 +415,13 @@ enum Object {
 }
 
 impl Object {
+    fn check_compressed_size(&self, size: usize) -> Result<()> {
+        if matches!(self, Self::Blob(_)) && size > LoadOptions::default().max_blob_bytes {
+            return Err(FormatError::LimitExceeded("compressed blob exceeds the bundle load limit".into()));
+        }
+        Ok(())
+    }
+
     fn compressed(&self) -> Vec<u8> {
         compress(&self.content())
     }
@@ -666,7 +676,7 @@ fn existing_object_is_valid(path: &Path, object: &Object, what: &str) -> Result<
     // zstd framing overhead while keeping damaged files bounded when inspected.
     let max_compressed_len = expected_len.saturating_add(expected_len / 8).saturating_add(4096);
     let max_compressed_len_u64 = u64::try_from(max_compressed_len).unwrap_or(u64::MAX);
-    if metadata.len() > max_compressed_len_u64 {
+    if metadata.len() > max_compressed_len_u64 || object.check_compressed_size(metadata.len() as usize).is_err() {
         return Ok((false, None));
     }
 
@@ -713,6 +723,28 @@ fn par_compress<'a>(objects: &[(&'a String, &'a Object)]) -> Result<Vec<Compress
     })
 }
 
+fn check_save_budget(tiles: impl Iterator<Item = usize>, blobs: impl Iterator<Item = usize>, limits: &LoadOptions) -> Result<()> {
+    let mut total = tiles.fold(0u64, |sum, len| sum.saturating_add(len as u64));
+    for len in blobs {
+        if len > limits.max_blob_bytes {
+            return Err(FormatError::LimitExceeded(format!("blob exceeds {} bytes", limits.max_blob_bytes)));
+        }
+        total = total.saturating_add(len as u64);
+    }
+    if total > limits.max_total_bytes {
+        return Err(FormatError::LimitExceeded(format!("bundle expands beyond {} bytes", limits.max_total_bytes)));
+    }
+    Ok(())
+}
+
+#[test]
+fn writer_enforces_blob_and_aggregate_load_limits() {
+    let limits = LoadOptions { max_blob_bytes: 8, max_total_bytes: 16, ..LoadOptions::default() };
+    assert!(check_save_budget([4, 4].into_iter(), [8].into_iter(), &limits).is_ok());
+    assert!(check_save_budget([4, 4].into_iter(), [9].into_iter(), &limits).is_err());
+    assert!(check_save_budget([5, 4].into_iter(), [8].into_iter(), &limits).is_err());
+}
+
 impl PcraftWriter {
     pub fn new() -> Self {
         Self::default()
@@ -725,11 +757,13 @@ impl PcraftWriter {
         self.reverify_budget = bytes;
     }
 
-    fn prepare(&mut self, doc: &Document, opts: &SaveOptions) -> Result<Prepared> {
+    fn prepare(&mut self, doc: &Document, opts: &SaveOptions, limits: &LoadOptions) -> Result<Prepared> {
+        admit_canvas(doc.size, limits)?;
         self.hash_cache.retain(|_, (w, _)| w.strong_count() > 0);
         convert::check_nesting(&doc.layers)?;
         let mut c = Collect { hash_cache: Some(&mut self.hash_cache), ..Default::default() };
         let document = convert::doc_m(doc, &mut c);
+        check_save_budget(c.tile_sizes.values().copied(), c.blobs.values().map(|b| b.len()), limits)?;
         let mut previews = Vec::new();
         if let Some(t) = &opts.thumbnail {
             previews.push((THUMB, png(t)?));
@@ -751,6 +785,9 @@ impl PcraftWriter {
             crate::finite::Problem::Other(m) => FormatError::Unsupported(format!("manifest: {m}")),
         })?;
         let manifest = serde_json::to_vec_pretty(&manifest)?;
+        if manifest.len() > limits.max_manifest_bytes {
+            return Err(FormatError::LimitExceeded(format!("manifest exceeds {} bytes", limits.max_manifest_bytes)));
+        }
         check_manifest_depth(&manifest)?;
         let stats = SaveStats { tiles_total: c.tiles.len(), blobs_total: c.blobs.len(), manifest_bytes: manifest.len(), ..Default::default() };
         let mut objects = BTreeMap::new();
@@ -765,7 +802,7 @@ impl PcraftWriter {
 
     /// Save as a ZIP bundle in memory.
     pub fn save_zip(&mut self, doc: &Document, opts: &SaveOptions) -> Result<(Vec<u8>, SaveStats)> {
-        let p = self.prepare(doc, opts)?;
+        let p = self.prepare(doc, opts, &LoadOptions::default())?;
         let mut stats = p.stats;
         let mut z = ZipWriter::new();
         z.add(MANIFEST, &p.manifest)?;
@@ -792,6 +829,7 @@ impl PcraftWriter {
                     fresh.remove(path).unwrap_or_else(|| Arc::new(obj.compressed()))
                 }
             };
+            obj.check_compressed_size(data.len())?;
             z.add(path, &data)?;
             next.insert(path.clone(), data);
         }
@@ -811,7 +849,7 @@ impl PcraftWriter {
         for path in [MANIFEST, THUMB, COMPOSITE] {
             validate_bundle_file(dir, &dir.join(path))?;
         }
-        let p = self.prepare(doc, opts)?;
+        let p = self.prepare(doc, opts, &LoadOptions::default())?;
         let mut stats = p.stats;
         if self.verified_directory.as_ref().is_none_or(|cache| cache.directory != canonical_dir) {
             self.verified_directory = Some(DirectoryVerificationCache { directory: canonical_dir.clone(), ..Default::default() });
@@ -858,7 +896,9 @@ impl PcraftWriter {
                 Object::Tile(..) => stats.tiles_written += 1,
                 Object::Blob(_) => stats.blobs_written += 1,
             }
-            write_bundle_file(dir, &object_path, &obj.compressed())?;
+            let compressed = obj.compressed();
+            obj.check_compressed_size(compressed.len())?;
+            write_bundle_file(dir, &object_path, &compressed)?;
             let written = path_signature(&object_path)?;
             if let Some(cache) = &mut self.verified_directory {
                 match written {

@@ -27,22 +27,40 @@ pub fn detect(px: &[[f32; 4]], w: usize, h: usize, min_score: f32) -> Result<Vec
 /// The faces in `doc`, best first: in the composite, or in the active layer's pixels when
 /// `all_layers` is off. Coordinates are document pixels.
 pub fn faces_in(doc: &Document, active: Option<LayerId>, all_layers: bool, min_score: f32) -> Result<Vec<Face>> {
+    if !faces::AVAILABLE {
+        return Err(EngineError::Other(UNAVAILABLE.into()));
+    }
+    // Limit source work as well as the detector buffer. Layer effects can require work outside
+    // the requested render band, so reject oversized canvases before invoking the compositor.
+    const MAX_SOURCE_PIXELS: u64 = 36_000_000;
+    const MAX_SOURCE_SIDE: u32 = 8192;
+    if doc.size.area() > MAX_SOURCE_PIXELS || doc.size.width.max(doc.size.height) > MAX_SOURCE_SIDE {
+        return Err(EngineError::Other(format!("face detection supports up to {MAX_SOURCE_PIXELS} canvas pixels and {MAX_SOURCE_SIDE} pixels per side")));
+    }
     let area = doc.bounds();
-    let (w, h) = (area.width() as usize, area.height() as usize);
+    let step = area.width().max(area.height()).div_ceil(faces::MAX_SIDE as u32).max(1);
+    let (w, h) = (area.width().div_ceil(step), area.height().div_ceil(step));
     let surface = active.and_then(|id| doc.layer(id)).and_then(|l| l.surface()).filter(|_| !all_layers);
     let px = match surface {
         Some(surf) => {
-            let mut px = vec![[0.0f32; 4]; w * h];
-            surf.read_rgba_into(area, &mut px);
+            let mut px = Vec::with_capacity((w * h) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    px.push(surf.rgba((x * step) as i32, (y * step) as i32));
+                }
+            }
             px
         }
-        None => photocraft_compose::render(doc, area).px,
+        None => photocraft_compose::render_reduced(doc, w, h).px,
     };
-    let found = detect(&px, w, h, min_score)?;
-    let (x0, y0) = (area.x0 as f32, area.y0 as f32);
+    let found = detect(&px, w as usize, h as usize, min_score)?;
+    let (sx, sy) = match surface {
+        Some(_) => (step as f32, step as f32),
+        None => (area.width() as f32 / w as f32, area.height() as f32 / h as f32),
+    };
     Ok(found
         .into_iter()
-        .map(|f| Face { rect: [f.rect[0] + x0, f.rect[1] + y0, f.rect[2], f.rect[3]], landmarks: f.landmarks.map(|[x, y]| [x + x0, y + y0]), ..f })
+        .map(|f| Face { rect: [f.rect[0] * sx, f.rect[1] * sy, f.rect[2] * sx, f.rect[3] * sy], landmarks: f.landmarks.map(|[x, y]| [x * sx, y * sy]), ..f })
         .collect())
 }
 

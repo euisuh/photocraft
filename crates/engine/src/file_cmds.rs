@@ -1050,6 +1050,12 @@ pub(crate) fn process_tree(inputs: &[BatchInput], output: &str, format: &str, sa
 }
 
 fn process_outputs<'a>(outputs: impl IntoIterator<Item = (&'a str, String)>, save: SaveOpts, f: &dyn Fn(&mut Session) -> Result<()>) -> Value {
+    let outputs: Vec<_> = outputs.into_iter().collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err((source, error)) = check_batch_destinations(outputs.iter().map(|(source, target)| (std::path::Path::new(source), std::path::Path::new(target))))
+    {
+        return json!({"files": [], "errors": [{"file": source.to_string_lossy(), "error": error}]});
+    }
     let mut files = Vec::new();
     let mut errors = Vec::new();
     let mut written = OutputClaims::default();
@@ -1074,6 +1080,28 @@ fn process_outputs<'a>(outputs: impl IntoIterator<Item = (&'a str, String)>, sav
         }
     }
     json!({"files": files, "errors": errors})
+}
+
+/// Preflight the complete plan before any original can be overwritten by another input.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_batch_destinations<'a>(
+    plan: impl Iterator<Item = (&'a std::path::Path, &'a std::path::Path)> + Clone,
+) -> std::result::Result<(), (&'a std::path::Path, String)> {
+    let mut sources = std::collections::HashMap::new();
+    for (index, (source, _)) in plan.clone().enumerate() {
+        if let Ok(path) = std::fs::canonicalize(source) {
+            let key = path.to_string_lossy().to_lowercase();
+            sources.entry(key).and_modify(|owner| *owner = None).or_insert(Some(index));
+        }
+    }
+    for (index, (source, target)) in plan.enumerate() {
+        if let Ok(path) = std::fs::canonicalize(target)
+            && sources.get(&path.to_string_lossy().to_lowercase()).is_some_and(|owner| *owner != Some(index))
+        {
+            return Err((source, format!("not written: {} would replace another input file", target.display())));
+        }
+    }
+    Ok(())
 }
 
 /// The output paths a batch run has written, so a later input whose output name matches an

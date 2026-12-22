@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+  schedule:
+    - cron: "17 2 * * *"
   workflow_dispatch:
     inputs:
       fuzz:
@@ -27,12 +30,10 @@ env:
   # disk with full debug info). The Windows test legs drop debuginfo entirely (see the test job).
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
-# A newer push to a PR branch cancels its older run. Runs on main are never cancelled: a merge
-# that lands while main's run is in progress waits for it, so every main state that gets a run is
-# checked to the end. (Cancelling here left main unverified whenever merges came close together.)
+# Each event has its own lane; a new main push supersedes the previous main push.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
   # Which OSes the test job runs on. main, manual runs and PRs labelled `full-ci` get Linux and
@@ -40,12 +41,12 @@ jobs:
   # platform: the app shell, UI, text and fonts, GPU, pen input, build scripts or the lockfile.
   # macOS is tested only by release.yml.
   platforms:
+    if: github.event_name != 'schedule'
     timeout-minutes: 10
     name: select platforms
     runs-on: ubuntu-latest
     outputs:
       legs: ${{ steps.pick.outputs.legs }}
-      web: ${{ steps.pick.outputs.web }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -67,16 +68,7 @@ jobs:
           all="[$linux,$(win unit),$(win integration)]"
           if [ "$EVENT" != pull_request ] || [ "$FULL" = true ]; then
             echo "legs=$all" >> "$GITHUB_OUTPUT"
-            echo "web=true" >> "$GITHUB_OUTPUT"
             exit 0
-          fi
-          # The browser build (a fat-LTO wasm build) runs only when something it compiles or
-          # packages changed: the web app and its packaging, crate sources and manifests (the web
-          # build compiles nearly every crate), the workspace manifests and this workflow.
-          if git diff --name-only "$BASE" HEAD | grep -Eq '^(apps/photocraft-web(-boot)?/|packaging/web/|packaging/env\.sh$|crates/[^/]+/(src/|Cargo\.toml$|build\.rs$)|Cargo\.(toml|lock)$|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yml$)'; then
-            echo "web=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "web=false" >> "$GITHUB_OUTPUT"
           fi
           if git diff --name-only "$BASE" HEAD | grep -Eq '^(apps/|crates/(ui-egui|text|gpu|tablet|heif)/|Cargo\.lock$|(.*/)?build\.rs$|\.github/workflows/ci\.yml$)'; then
             echo "legs=$all" >> "$GITHUB_OUTPUT"
@@ -89,6 +81,9 @@ jobs:
     name: test (${{ matrix.os }}${{ matrix.part != 'all' && format(', {0}', matrix.part) || '' }})
     needs: platforms
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ci-test-${{ github.event_name }}-${{ github.ref }}-${{ matrix.os }}-${{ matrix.part }}
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
@@ -206,7 +201,7 @@ jobs:
     timeout-minutes: 5
     name: test (windows-latest)
     needs: [platforms, test, test-variants]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     steps:
       - env:
@@ -222,6 +217,7 @@ jobs:
   # that job's key) and saves none: the dependencies are the same, and the 10 GB cache budget is
   # tight (#2688).
   test-variants:
+    if: github.event_name != 'schedule'
     timeout-minutes: 100
     name: test (${{ matrix.variant }})
     runs-on: ubuntu-latest
@@ -281,7 +277,8 @@ jobs:
 
   corpus:
     timeout-minutes: 30
-    # Real-file corpus tests (cargo feature `corpus`), on every PR and on main. The corpora are
+    if: github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Real-file corpus tests (cargo feature `corpus`). The corpora are
     # pinned in xtask/src/corpus_pins.rs and sha256-verified (xtask/*.sha256) after both a cache
     # restore and a download; a missing corpus fails the tests. The cache key changes only when a
     # pin or manifest does, so normally this restores in seconds (fork PRs read the base cache).
@@ -313,6 +310,7 @@ jobs:
         run: cargo xtask test-corpus
 
   wasm:
+    if: github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 30
     name: wasm32 check
     runs-on: ubuntu-latest
@@ -332,9 +330,8 @@ jobs:
   web:
     timeout-minutes: 60
     name: web build and wasm size gate
-    # PRs run it only when web-relevant files change (see `platforms`); main always does.
-    needs: platforms
-    if: needs.platforms.outputs.web == 'true'
+    # The merge queue verifies the packaged browser build before main receives it.
+    if: github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
       # Match release.yml so PR results reflect what would actually ship.
@@ -350,10 +347,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: Install trunk
-        run: |
-          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar -xz -C "$HOME/.cargo/bin" trunk
-          trunk --version
+        run: cargo install trunk --version "=${TRUNK_VERSION}" --locked
       # package.sh runs Trunk's release builds, validates relative URLs, cuts the wasm into
       # parts, checks the 24 MiB per-file limit and exercises the packaging step release.yml uses.
       - name: Build and verify browser release
@@ -377,11 +371,20 @@ jobs:
             row "largest file in the site: ${largest#* }" "${largest%% *}" "24 MiB"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  panic-hunt:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p photocraft-engine --test panic_hunt -- --ignored
+
   fuzz:
     timeout-minutes: 60
     name: fuzz (${{ matrix.target.crate }}/${{ matrix.target.name }})
-    # Placeholder: manual trigger only until a nightly schedule is enabled.
-    if: github.event_name == 'workflow_dispatch' && inputs.fuzz
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.fuzz)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -416,8 +419,10 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
       - name: Fuzz
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '600' }}
         working-directory: crates/${{ matrix.target.crate }}
-        run: cargo fuzz run ${{ matrix.target.name }} ${{ matrix.target.args }} -- -max_total_time=${{ inputs.fuzz_seconds }}
+        run: cargo fuzz run ${{ matrix.target.name }} ${{ matrix.target.args }} -- -max_total_time="$FUZZ_SECONDS"
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@v4

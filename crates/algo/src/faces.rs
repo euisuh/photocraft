@@ -66,6 +66,7 @@ pub fn detect(px: &[[f32; 4]], w: usize, h: usize, min_score: f32) -> Option<Vec
         .into_iter()
         .filter(|f| f.score >= min_score)
         .map(|f| Face { score: f.score, rect: f.rect.map(|v| v * s), landmarks: f.landmarks.map(|[x, y]| [x * s, y * s]) })
+        .filter(|f| f.rect.iter().chain(f.landmarks.iter().flatten()).all(|v| v.is_finite()))
         .collect();
     Some(faces)
 }

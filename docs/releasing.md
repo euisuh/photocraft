@@ -3,7 +3,10 @@
 Every push to the `release` branch runs `.github/workflows/release.yml`. The workflow builds
 signed installers for macOS, Windows, Linux and the web, plus a FreeBSD tarball, then creates
 or updates a **draft** GitHub Release named `PhotoCraft v<version>`. Nobody sees a draft until a
-maintainer publishes it.
+maintainer publishes it. The Documentation workflow publishes the latest stable browser
+archive and the PSD fidelity report together with the book. Configure GitHub Pages to
+use GitHub Actions as its publishing source and allow the `github-pages` environment to
+deploy from `main` and published release tags.
 
 This is PhotoCraft's implementation of the shared
 [release playbook](release-playbook.md). User-facing names say **PhotoCraft**. Files, binaries
@@ -23,7 +26,10 @@ and ids stay lowercase (`photocraft-<version>-<platform>-<arch>.<ext>`, `ai.stor
 2. **Merge `main` into `release`** (or fast-forward it) and push. The workflow starts by itself.
 3. **Wait for the draft.** After about 30 to 45 minutes (notarization is the slow part), the
    Releases page has a draft `PhotoCraft v0.2.0`, tagged `v0.2.0` on the pushed commit, with
-   every artifact and `SHA256SUMS.txt`. The notes are generated from the merged PRs.
+   every artifact and `SHA256SUMS.txt`. The final job attaches install manifests and groups
+   conventional commits under Features, Fixes, and Performance. Add
+   `packaging/highlights/<version>.md` before cutting the release for a curated Highlights section.
+   Attachments can be submitted to package registries after publication.
 4. **Check it.** Download an installer or two and look at the job summaries. Any
    `::warning::` there means a signing secret was missing and that artifact is unsigned.
 5. **Add the scorecard deltas** to the draft's notes: what moved in

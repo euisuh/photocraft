@@ -592,3 +592,16 @@ backend command without submitting; it writes a PDF only when `output` is explic
 without an output requires `dryRun: true`. Remembered print settings omit `output`, `dryRun` and
 `send`, so Print One Copy derives submission from its own output choice. Shared spooler transport
 files are automatically removed on Windows; CUPS needs none.
+
+### PSD fidelity report
+
+Generate the nightly site's per-file PhotoCraft results locally with the pinned Photoshop corpus.
+
+```sh
+cargo xtask corpus --photoshop
+PHOTOCRAFT_FIDELITY_REPORT="$PWD/psd-fidelity.html" cargo test --release --locked \
+  -p photocraft-io --features corpus --test corpus photoshop_oracle_corpus
+```
+
+The report uses the same CPU compositor, merged-image and thumbnail comparisons, and
+pass criteria as the corpus test. The group column follows the corpus directory layout.

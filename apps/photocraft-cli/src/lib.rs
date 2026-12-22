@@ -469,10 +469,17 @@ fn batch(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> R {
     let mut written = photocraft_engine::file_cmds::OutputClaims::default();
     // `--format .jpg` names outputs `<stem>.jpg`, as `--format jpg` does (#490).
     let format = a.get("--format").map(|f| f.strip_prefix('.').unwrap_or(f));
-    for input in &inputs {
-        let ext = format.map(str::to_owned).or_else(|| input.extension().map(|e| e.to_string_lossy().into_owned())).unwrap_or_else(|| "png".into());
-        let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let target = out_dir.join(format!("{stem}.{ext}"));
+    let outputs: Vec<_> = inputs
+        .iter()
+        .map(|input| {
+            let ext = format.map(str::to_owned).or_else(|| input.extension().map(|e| e.to_string_lossy().into_owned())).unwrap_or_else(|| "png".into());
+            let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            (out_dir.join(format!("{stem}.{ext}")), ext)
+        })
+        .collect();
+    photocraft_engine::file_cmds::check_batch_destinations(inputs.iter().zip(&outputs).map(|(input, (target, _))| (input.as_path(), target.as_path())))
+        .map_err(|(_, error)| error)?;
+    for (input, (target, ext)) in inputs.iter().zip(outputs) {
         let target_text = target.to_string_lossy();
         let r = (|| -> Result<Vec<String>, String> {
             written.check(&target_text)?;
@@ -602,6 +609,26 @@ mod missing_font_warning_tests {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let code = run(&args, &mut output, &mut errors);
         (code, String::from_utf8(output).unwrap(), String::from_utf8(errors).unwrap())
+    }
+
+    #[test]
+    fn in_place_batch_rejects_cross_input_overwrites_before_saving() {
+        let dir = std::env::temp_dir().join(format!("photocraft-cli-in-place-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = [dir.join("a.bmp"), dir.join("a.png")];
+        for path in &paths {
+            let (code, _, error) = invoke(&["run", "--new", r#"{"width":2,"height":2,"background":"white"}"#, "--out", path.to_str().unwrap()]);
+            assert_eq!(code, 0, "{error}");
+        }
+        let before = paths.clone().map(|path| std::fs::read(path).unwrap());
+        let actions = dir.join("actions.json");
+        std::fs::write(&actions, "[]").unwrap();
+        let folder = dir.to_str().unwrap();
+        let (code, _, error) = invoke(&["batch", "--actions", actions.to_str().unwrap(), "--in", folder, "--out", folder, "--in-place", "--format", "png"]);
+        assert_ne!(code, 0);
+        assert!(error.contains("another input file"), "{error}");
+        assert_eq!(paths.map(|path| std::fs::read(path).unwrap()), before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

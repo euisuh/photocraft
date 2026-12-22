@@ -16,24 +16,82 @@ on:
       - "README.md"
       - "SECURITY.md"
       - ".github/workflows/docs.yml"
+  release:
+    types: [published]
+  schedule:
+    - cron: "41 4 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: docs-${{ github.ref }}
+  group: docs-${{ github.event_name == 'pull_request' && github.ref || 'site' }}
   cancel-in-progress: true
 
 jobs:
   build:
-    timeout-minutes: 15
+    timeout-minutes: 45
     name: mdBook build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'release' && 'main' || github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Install mdBook
         run: cargo install mdbook --version 0.4.52 --locked
       - name: Build documentation
         run: mdbook build book
+
+      - uses: Swatinem/rust-cache@v2
+        if: github.repository == 'storytold/photocraft' && github.event_name != 'pull_request'
+        with:
+          key: fidelity-site
+      - name: Build PSD fidelity report
+        if: github.repository == 'storytold/photocraft' && github.event_name != 'pull_request'
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          PHOTOCRAFT_FIDELITY_REPORT: ${{ github.workspace }}/book/output/psd-fidelity.html
+        run: |
+          cargo xtask corpus --photoshop
+          cargo test --release --locked -p photocraft-io --features corpus --test corpus photoshop_oracle_corpus
+      - name: Stage the latest stable browser release
+        if: github.repository == 'storytold/photocraft' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --json tagName --jq .tagName)
+          version=${tag#v}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          archive="photocraft-web-$version.zip"
+          bundle="photocraft-web-$version"
+          stage=$(mktemp -d)
+          gh release download "$tag" --dir "$stage" --pattern "$archive" --pattern SHA256SUMS.txt
+          (
+            cd "$stage"
+            awk -v file="$archive" '$2 == file || $2 == "*"file' SHA256SUMS.txt | sha256sum --check --strict
+            unzip -q "$archive"
+            test -f "$bundle/index.html"
+          )
+          mv "$stage/$bundle" book/output/editor
+      - uses: actions/upload-pages-artifact@v3
+        if: github.repository == 'storytold/photocraft' && github.event_name != 'pull_request'
+        with:
+          path: book/output
+
+  deploy:
+    needs: build
+    if: github.repository == 'storytold/photocraft' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: pages

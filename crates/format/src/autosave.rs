@@ -238,7 +238,7 @@ pub fn discard_recovery(recovery_dir: &Path, entry: &RecoveryEntry) -> Result<()
 
 /// The crash-recovery autosaves of one app session, keyed by document id (the `DocId` value).
 ///
-/// New documents save under `doc-<session>-<id>`, with a `<session>` unique to this store: ids
+/// New documents save under `doc-<session>-<id>-<generation>`, with a `<session>` unique to this store: ids
 /// restart every launch, so a new document must never overwrite an entry an earlier launch left.
 /// A recovered document [adopts](Self::adopt) the entry it was loaded from. Its autosaves replace
 /// that entry in place (each save is atomic, so the old copy stays loadable until the new one is
@@ -250,6 +250,8 @@ pub struct RecoveryStore {
     session: String,
     savers: HashMap<u64, Autosaver>,
     adopted: HashMap<u64, String>,
+    cleanup: Vec<JoinHandle<()>>,
+    next_key: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -261,7 +263,7 @@ impl RecoveryStore {
         let session = format!("{t:x}_{:x}_{:x}", std::process::id(), STORES.fetch_add(1, Ordering::Relaxed));
         let dir = recovery_dir.into();
         sweep_orphans(&dir, ORPHAN_AGE);
-        RecoveryStore { dir, session, savers: HashMap::new(), adopted: HashMap::new() }
+        RecoveryStore { dir, session, savers: HashMap::new(), adopted: HashMap::new(), cleanup: Vec::new(), next_key: 0 }
     }
 
     /// Load every recoverable document, newest first, with the entry it came from. Nothing is
@@ -286,7 +288,10 @@ impl RecoveryStore {
     pub fn autosave_checked(&mut self, doc: &Arc<Document>, revision: u64, original_path: Option<String>) -> std::result::Result<(), String> {
         let id = doc.id.0;
         let saver = self.savers.entry(id).or_insert_with(|| {
-            let key = self.adopted.get(&id).cloned().unwrap_or_else(|| format!("doc-{}-{id}", self.session));
+            let key = self.adopted.get(&id).cloned().unwrap_or_else(|| {
+                self.next_key += 1;
+                format!("doc-{}-{id}-{}", self.session, self.next_key)
+            });
             Autosaver::new(&self.dir, &key)
         });
         saver.request_checked(doc.clone(), revision, original_path, SaveOptions::default())
@@ -294,6 +299,7 @@ impl RecoveryStore {
 
     /// Return completed write outcomes as (document id, revision, outcome), without blocking.
     pub fn take_completed(&mut self) -> Vec<(u64, u64, std::result::Result<(), String>)> {
+        self.cleanup.retain(|job| !job.is_finished());
         self.savers.iter().flat_map(|(&id, saver)| saver.take_completed().into_iter().map(move |(revision, result)| (id, revision, result))).collect()
     }
 
@@ -304,6 +310,43 @@ impl RecoveryStore {
         let adopted = self.adopted.remove(&doc_id).map_or(Ok(()), |key| remove_entry(&self.dir, &key));
         own.and(adopted)
     }
+
+    /// Queue removal off the rendering thread. A subsequent autosave uses a fresh bundle key.
+    pub fn discard_background(&mut self, doc_id: u64) -> Result<()> {
+        let mut saver = self.savers.remove(&doc_id);
+        let adopted = self.adopted.remove(&doc_id);
+        if saver.is_none() && adopted.is_none() {
+            return Ok(());
+        }
+        // Move only the thread handle into the closure: a failed spawn must not drop an
+        // Autosaver with a pending join on the caller's thread.
+        let worker = saver.as_mut().and_then(|s| {
+            s.tx.take();
+            s.handle.take()
+        });
+        let dir = self.dir.clone();
+        self.cleanup.push(std::thread::Builder::new().name("autosave-cleanup".into()).spawn(move || {
+            if let Some(worker) = worker {
+                let _ = worker.join();
+            }
+            if let Some(saver) = saver {
+                let _ = saver.discard();
+            }
+            if let Some(key) = adopted {
+                let _ = remove_entry(&dir, &key);
+            }
+        })?);
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RecoveryStore {
+    fn drop(&mut self) {
+        for job in self.cleanup.drain(..) {
+            let _ = job.join();
+        }
+    }
 }
 
 /// How long recovery data must have been left untouched before [`sweep_orphans`] may remove
@@ -313,7 +356,7 @@ impl RecoveryStore {
 const ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// Best-effort removal of recovery data nothing can ever load or clean up:
-/// - `<key>.pcraft` bundle folders with no `<key>.json` sidecar and no readable manifest (a
+/// - `<key>.pcraft` bundle folders with neither a `<key>.json` sidecar nor a manifest (a
 ///   crash in the middle of a document's first autosave). A sidecar-less bundle whose manifest
 ///   was committed is complete and listed by `list_recovery`, so it is kept;
 /// - `*.pcsave.tmp` files left by an interrupted atomic write (see [`crate::atomic::temp_name`])
@@ -340,11 +383,12 @@ fn sweep_orphans(recovery_dir: &Path, min_age: std::time::Duration) {
         if key.is_empty() || sanitize(key) != key {
             continue;
         }
-        // Anything at the sidecar's path (even a broken one) keeps the bundle.
-        let has_sidecar = std::fs::symlink_metadata(recovery_dir.join(format!("{key}.json"))).is_ok();
         let parts = [path.clone(), path.join("tiles"), path.join("blobs")];
-        // A committed bundle is recoverable work: keep exactly what `list_recovery` lists.
-        if !has_sidecar && sidecarless_entry(recovery_dir, &path).is_none() && parts.iter().all(|p| untouched_for(p, min_age, true)) {
+        let missing = |p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if parts.iter().all(|p| untouched_for(p, min_age, true))
+            && missing(recovery_dir.join(format!("{key}.json")))
+            && missing(path.join(crate::store::MANIFEST))
+        {
             let _ = std::fs::remove_dir_all(&path);
         } else {
             bundles.extend(parts);
@@ -421,6 +465,36 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn background_discard_returns_while_a_write_is_pending() {
+        let dir = std::env::temp_dir().join(format!("pcraft-delayed-discard-{}", std::process::id()));
+        let mut store = RecoveryStore::new(&dir);
+        let mut saver = Autosaver::new(&dir, "delayed");
+        saver.shutdown();
+        let bundle = saver.bundle_path();
+        let (release, wait) = mpsc::channel();
+        let delayed_bundle = bundle.clone();
+        saver.handle = Some(std::thread::spawn(move || {
+            wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            std::fs::create_dir_all(delayed_bundle).unwrap();
+        }));
+        store.savers.insert(42, saver);
+
+        let (returned, done) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            store.discard_background(42).unwrap();
+            returned.send(()).unwrap();
+            drop(store);
+        });
+        let result = done.recv_timeout(std::time::Duration::from_secs(2));
+        release.send(()).unwrap();
+        caller.join().unwrap();
+        assert!(result.is_ok(), "discard must return while storage is still delayed");
+        assert!(!bundle.exists(), "cleanup must run after the delayed write");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn sweep_removes_orphaned_bundles_and_foreign_temp_files_only() {
         let dir = std::env::temp_dir().join(format!(
             "pcraft-sweep-{}-{}",
@@ -436,6 +510,9 @@ mod tests {
         let orphan = dir.join("doc-crashed-1.pcraft");
         std::fs::create_dir_all(orphan.join("tiles")).unwrap();
         std::fs::write(orphan.join("tiles/abc.zst"), b"partial").unwrap();
+        let unrecognized = dir.join("future.pcraft");
+        std::fs::create_dir(&unrecognized).unwrap();
+        std::fs::write(unrecognized.join(crate::store::MANIFEST), br#"{"format_version":999}"#).unwrap();
         // Stale temp files: another process's (swept) and this process's (kept, may be in flight).
         let foreign = [dir.join(".kept.json.4294967294-3.pcsave.tmp"), dir.join("kept.pcraft/.manifest.json.4294967294-0.pcsave.tmp")];
         let own = dir.join(format!(".kept.json.{}-9.pcsave.tmp", std::process::id()));
@@ -451,6 +528,7 @@ mod tests {
         assert!(orphan.is_dir() && foreign.iter().all(|p| p.is_file()));
 
         sweep_orphans(&dir, std::time::Duration::ZERO);
+        assert!(unrecognized.join(crate::store::MANIFEST).is_file());
         assert!(!orphan.exists(), "a bundle without a sidecar is swept");
         assert!(foreign.iter().all(|p| !p.exists()), "another process's temp files are swept");
         assert!(own.is_file(), "this process's temp files are kept");

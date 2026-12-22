@@ -360,7 +360,7 @@ fn recovery_services(dir: Option<PathBuf>) -> Services {
         })),
         autosave_results: Some(Box::new(move || with_store(&s4, |s| s.take_completed()).unwrap_or_default())),
         discard_autosave: Some(Box::new(move |id: u64| {
-            let _ = with_store(&s2, |s| s.discard(id));
+            let _ = with_store(&s2, |s| s.discard_background(id));
         })),
         recover: Some(Box::new(move || {
             let Some(dir) = recover_dir.as_ref() else { return Vec::new() };
