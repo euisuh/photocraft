@@ -158,7 +158,7 @@ fn recovered_entries_survive_a_second_crash_until_saved_or_closed() {
         assert_eq!(docs.len(), 2);
         assert_eq!(list_recovery(&dir).len(), 2, "recovering must not delete the entries");
         for (i, key) in docs.keys().enumerate() {
-            launch.adopt(10 + i as u64, key);
+            launch.adopt(10 + i as u64, key).unwrap();
         }
         docs.into_keys().collect()
     };
@@ -168,8 +168,8 @@ fn recovered_entries_survive_a_second_crash_until_saved_or_closed() {
         let mut launch = RecoveryStore::new(&dir);
         let docs = recovered(&launch);
         assert_eq!(docs.values().cloned().collect::<Vec<_>>(), vec![same(a.clone()), same(b.clone())]);
-        launch.adopt(20, &keys[0]);
-        launch.adopt(21, &keys[1]);
+        launch.adopt(20, &keys[0]).unwrap();
+        launch.adopt(21, &keys[1]).unwrap();
         launch.autosave(&Arc::new(edited.clone()), 9, None);
         launch.discard(21).unwrap();
         assert_eq!(list_recovery(&dir).len(), 1, "closing removes the adopted entry");
@@ -181,7 +181,7 @@ fn recovered_entries_survive_a_second_crash_until_saved_or_closed() {
     // Launch 4 recovers it once more and saves it: the entry goes.
     let mut launch = RecoveryStore::new(&dir);
     assert_eq!(recovered(&launch).into_values().collect::<Vec<_>>(), vec![same(edited)]);
-    launch.adopt(30, &keys[0]);
+    launch.adopt(30, &keys[0]).unwrap();
     launch.discard(30).unwrap();
     assert!(list_recovery(&dir).is_empty());
     drop(launch);
@@ -202,7 +202,7 @@ fn new_documents_never_overwrite_surviving_entries() {
     let fresh = version(1, 8, ColorMode::Rgb);
     {
         let mut launch = RecoveryStore::new(&dir);
-        launch.adopt(5, "doc-1");
+        launch.adopt(5, "doc-1").unwrap();
         launch.autosave(&Arc::new(fresh.clone()), 3, None);
     }
     let docs = recovered(&RecoveryStore::new(&dir));
@@ -212,7 +212,7 @@ fn new_documents_never_overwrite_surviving_entries() {
     assert!(docs.values().any(|d| *d == same(fresh.clone())));
     // Closing the new document removes only its own entry.
     let mut launch = RecoveryStore::new(&dir);
-    launch.adopt(5, "doc-1");
+    launch.adopt(5, "doc-1").unwrap();
     launch.autosave(&Arc::new(fresh), 3, None);
     launch.discard(1).unwrap();
     assert_eq!(list_recovery(&dir).len(), 3);

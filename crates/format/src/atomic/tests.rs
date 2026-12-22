@@ -297,3 +297,25 @@ fn sync_file_flushes_a_local_file() {
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
     sync_file(&file).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn new_save_follows_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD: &str = "PHOTOCRAFT_TEST_UMASK_022";
+    if std::env::var_os(CHILD).is_some() {
+        let dir = TempDir::new("umask");
+        let path = dir.0.join("new.psd");
+        atomic_write(&path, b"new").unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_no_temp(&dir.0);
+        return;
+    }
+    let status = std::process::Command::new("sh")
+        .args(["-c", "umask 022; exec \"$1\" --exact atomic::tests::new_save_follows_umask", "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

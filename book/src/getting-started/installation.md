@@ -2,6 +2,8 @@
 
 PhotoCraft is currently an early-alpha project. Release artifacts, when available, are published through the repository's GitHub Releases page. Verify the release notes and checksums before running downloaded artifacts.
 
+[Open PhotoCraft in your browser](https://storytold.github.io/photocraft/editor/) or download the web zip from GitHub Releases to host it yourself.
+
 For source builds, continue to [Building](building.md). The desktop application, headless CLI, and web target are separate workspace applications:
 
 - `apps/photocraft`: native desktop application

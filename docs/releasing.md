@@ -344,3 +344,17 @@ The outputs are committed, so packaging never needs those tools.
 workflows or the icons. It runs actionlint, shellcheck, a PowerShell parse, xmllint,
 `desktop-file-validate`, `appstreamcli validate`, and a YAML check that the two Flatpak
 manifests agree on the runtime and permissions.
+
+### Pages and package channels
+
+Set the upstream Pages source to **GitHub Actions**. The documentation workflow
+builds the book from `main`, generates the PSD compatibility reports, and
+publishes them together with the checksum-verified stable browser release.
+A failure in any of these steps stops deployment.
+
+The draft release includes the Homebrew cask and winget manifest generated
+from `SHA256SUMS.txt`. Promoting them requires access to the organization's
+Homebrew tap and a winget submission. The source-build Flatpak manifest
+described above is the input to a separate Flathub submission. For crates.io,
+package the standalone `photocraft-psd` crate with `cargo package -p photocraft-psd --locked`
+before publishing a reviewed version with the organization account.

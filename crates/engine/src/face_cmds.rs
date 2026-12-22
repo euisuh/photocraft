@@ -113,6 +113,7 @@ mod tests {
     use crate::Session;
 
     #[test]
+    #[cfg_attr(debug_assertions, ignore = "run with --release for the 61-megapixel composite")]
     fn detect_faces_accepts_a_61_megapixel_document() {
         let mut s = Session::new();
         s.execute("file.new", json!({"width": 9536, "height": 6400, "background": "transparent"})).unwrap();

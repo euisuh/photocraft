@@ -11,7 +11,8 @@ name: Perf (nightly)
 
 on:
   schedule:
-    - cron: "23 3 * * *"
+    - cron: "23 3 * * 1-6"
+    - cron: "23 3 * * 0"
   workflow_dispatch:
     inputs:
       quick:
@@ -38,7 +39,7 @@ jobs:
     name: perf (macOS, Apple GPU)
     # Pinned image, not -latest: the machine class must stay fixed for comparisons.
     runs-on: macos-15
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,7 +54,7 @@ jobs:
       - name: Run benchmarks
         id: perf
         env:
-          QUICK: ${{ inputs.quick }}
+          QUICK: ${{ github.event.schedule == '23 3 * * 1-6' || inputs.quick }}
           UPDATE: ${{ inputs.update_baseline }}
         run: |
           args=()

@@ -765,6 +765,22 @@ fn load_files_into_stack_and_image_processor_and_batch() {
     assert_eq!(r["files"].as_array().unwrap().len(), 2, "{r}");
     assert!(r["errors"].as_array().unwrap().is_empty(), "{r}");
     assert!(std::path::Path::new(&join(&quick_out, "a.png")).is_file());
+    let original = std::fs::read(join(&input, "a.png")).unwrap();
+    let r = s
+        .execute(
+            "file.automate.batch",
+            json!({
+                "steps": [["actions.play", {"action": "Nested"}]],
+                "calledActions": [{"name": "Nested", "steps": [
+                    ["image.adjustments.invert", {}], ["file.saveACopy", {"path": join(&input, "a.png")}]
+                ]}],
+                "input": [join(&input, "a.png")], "output": join(&dir, "nested"), "format": "png"
+            }),
+        )
+        .unwrap();
+    assert!(r["errors"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(r["files"].as_array().unwrap().len(), 1);
+    assert_eq!(std::fs::read(join(&input, "a.png")).unwrap(), original);
     assert!(s.execute("file.automate.batch", json!({"steps": [["no.such.command", {}]], "input": input, "output": out})).is_err());
 }
 

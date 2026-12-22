@@ -19,8 +19,8 @@ concurrency:
 
 jobs:
   release:
-    # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
-    uses: storytold/craft-common-actions/.github/workflows/release.yml@main
+    # Review changes to the shared signer in Dependabot update PRs.
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@5c6d94042c1d334c751ab24ed46e149043a02acd
     with:
       app-name: photocraft
       app-title: PhotoCraft

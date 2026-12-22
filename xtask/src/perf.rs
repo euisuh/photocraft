@@ -837,6 +837,9 @@ pub fn run(root: &Path, rest: &[&str]) -> Result<(), String> {
     println!("wrote {}", out_dir.join("results.json").display());
 
     if o.update_baseline {
+        if overloaded(&results) {
+            return Err("benchmark load exceeded available CPU cores; baseline left untouched".into());
+        }
         let nb = updated_baseline(baseline_value.as_ref(), &results);
         let text = serde_json::to_string_pretty(&nb).map_err(|e| format!("encode baseline: {e}"))?;
         write(&root.join(BASELINE), &format!("{text}\n"))?;
@@ -881,6 +884,22 @@ pub fn fmt_load(v: Option<&Value>) -> String {
     v.and_then(Value::as_array).map_or_else(|| "n/a".into(), |a| a.iter().filter_map(Value::as_f64).map(|x| format!("{x:.2}")).collect::<Vec<_>>().join(" / "))
 }
 
+fn overloaded(results: &Value) -> bool {
+    let Some(cores) = results.pointer("/machine/cores").and_then(Value::as_f64).filter(|&n| n > 0.0) else { return false };
+    let over = |load: Option<&Value>| load.and_then(|v| v.get(0)).and_then(Value::as_f64).is_some_and(|n| n > cores);
+    over(results.get("load_avg_start"))
+        || over(results.get("load_avg_end"))
+        || results.get("benches").and_then(Value::as_object).is_some_and(|b| b.values().any(|v| over(v.get("load_avg_before"))))
+}
+
+#[test]
+fn flags_perf_load_above_machine_capacity() {
+    let mut results = json!({"machine": {"cores": 8}, "load_avg_start": [8.0, 9.0, 9.0], "load_avg_end": null});
+    assert!(!overloaded(&results));
+    results["benches"] = json!({"compose": {"load_avg_before": [8.1, 2.0, 2.0]}});
+    assert!(overloaded(&results));
+}
+
 /// The Markdown summary of one run: context lines and the scenario table.
 pub fn render_summary(results: &Value, outcomes: &[Outcome], baseline_note: Option<&str>) -> String {
     let m = results.get("machine").cloned().unwrap_or(Value::Null);
@@ -901,6 +920,9 @@ pub fn render_summary(results: &Value, outcomes: &[Outcome], baseline_note: Opti
         fmt_load(results.get("load_avg_start")),
         fmt_load(results.get("load_avg_end")),
     );
+    if overloaded(results) {
+        out.push_str("- High system load: one-minute load exceeded available CPU cores. Treat these timings as provisional.\n");
+    }
     if let Some(n) = baseline_note {
         out.push_str(&format!("- {n}\n"));
     }

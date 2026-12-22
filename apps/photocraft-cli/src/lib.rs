@@ -22,6 +22,8 @@ USAGE:
       --tga-bits sets a TGA's bits per pixel: 32 writes the alpha channel (or else the transparency) as
       its alpha, 24 none. Without it: 32 with an alpha channel or transparency, else 24.
       --dpx-bits sets a DPX's bits per sample. Without it: 8 for an 8-bit document, else 16.
+  photocraft-cli check <file.psd|file.psb> [--max-bytes <N>]
+      Report PSD/PSB byte fidelity and layer parsing as JSON.
   photocraft-cli info <file> [--compact]
       Print the document as JSON (size, mode, depth, layer tree).
   photocraft-cli run (<file> | --new <json>) --cmd <id> [--params <json>] [--cmd …] [--out <file>] [--format <ext>] [--quality <1-100>] [--tiff-layers] [--tga-bits <24|32>] [--dpx-bits <8|10|12|16>]
@@ -70,6 +72,7 @@ struct Subcommand {
 
 const SUBCOMMANDS: &[Subcommand] = &[
     Subcommand { name: "convert", values: &["--format", "--quality", "--tga-bits", "--dpx-bits"], bare: &["--tiff-layers"], run: convert },
+    Subcommand { name: "check", values: &["--max-bytes"], bare: &[], run: |a, out, _| check(a, out) },
     Subcommand { name: "info", values: &[], bare: &["--compact"], run: |a, out, _| info(a, out) },
     Subcommand {
         name: "run",
@@ -255,6 +258,33 @@ fn convert(a: &Args, _out: &mut dyn Write, err: &mut dyn Write) -> R {
 fn print_json(out: &mut dyn Write, v: &Value, compact: bool) -> R {
     let s = if compact { serde_json::to_string(v) } else { serde_json::to_string_pretty(v) }.map_err(|e| e.to_string())?;
     writeln!(out, "{s}").map_err(|e| e.to_string())
+}
+
+fn check(a: &Args, out: &mut dyn Write) -> R {
+    use photocraft_psd::check::{DEFAULT_MAX_BYTES, roundtrip};
+
+    let [path] = a.positional.as_slice() else { return Err("check needs one PSD or PSB file".into()) };
+    let limit = a
+        .get("--max-bytes")
+        .map_or(Ok(DEFAULT_MAX_BYTES), |value| value.parse::<usize>().ok().filter(|&n| n > 0).ok_or("--max-bytes needs a positive integer"))?;
+    let report = roundtrip(Path::new(path), limit)?;
+    writeln!(
+        out,
+        "{}",
+        json!({
+            "inputBytes": report.input_bytes,
+            "rewrittenBytes": report.rewritten_bytes,
+            "firstDifference": report.first_difference,
+            "layerRecords": report.layer_records,
+            "layerError": report.layer_error,
+        })
+    )
+    .map_err(|e| e.to_string())?;
+    match (report.first_difference, report.layer_error) {
+        (Some(offset), _) => Err(format!("PSD round-trip first differs at byte {offset}")),
+        (None, Some(error)) => Err(format!("PSD layer records could not be read: {error}")),
+        (None, None) => Ok(()),
+    }
 }
 
 fn info(a: &Args, out: &mut dyn Write) -> R {
@@ -490,9 +520,10 @@ fn batch(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> R {
             // Steps that play another action find it in the set; the session's playback stack
             // stops an action that calls itself.
             h.session.actions.list = set.clone();
+            h.session.actions.batch_playback = true;
             h.open(input).map_err(|e| e.to_string())?;
             for (id, p) in &actions {
-                if photocraft_engine::actions_cmds::shell_view_command(id) || photocraft_engine::actions_cmds::shell_save_command(id) {
+                if photocraft_engine::actions_cmds::skip_batch_step(id) {
                     continue;
                 }
                 let r = h.command_run(id, p.clone()).map_err(|e| format!("`{id}`: {e}"))?;
@@ -743,6 +774,27 @@ mod batch_action_set_tests {
         (code, String::from_utf8(output).unwrap(), String::from_utf8(errors).unwrap())
     }
 
+    #[test]
+    fn check_reports_psd_fidelity_as_json() {
+        let path = std::env::temp_dir().join(format!("photocraft-cli-check-{}.psd", std::process::id()));
+        let mut builder = photocraft_psd::PsdBuilder::new(1, 1);
+        builder.composite(photocraft_psd::PixelData::Rgba8(vec![0, 0, 0, 255]));
+        let bytes = builder.to_bytes().unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let path_arg = path.to_str().unwrap();
+        let (code, stdout, stderr) = invoke(&["check", path_arg]);
+        assert_eq!(code, 0, "{stderr}");
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(report["inputBytes"], bytes.len());
+        assert_eq!(report["rewrittenBytes"], bytes.len());
+        assert!(report["firstDifference"].is_null());
+        assert!(report["layerError"].is_null());
+        let (code, _, _) = invoke(&["check", path_arg, "--max-bytes", "1"]);
+        assert_ne!(code, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// A batched action that plays another action of its set finds it in every file's session; a
     /// failure inside the called action fails the file, and a self-call stops instead of looping.
     #[test]
@@ -757,7 +809,7 @@ mod batch_action_set_tests {
         }
         let set = json!({"version": 1, "actions": [
             {"name": "Outer", "steps": [["actions.play", {"action": "Rotate"}]]},
-            {"name": "Rotate", "steps": [["image.imageRotation.90cw", {}]]},
+            {"name": "Rotate", "steps": [["image.imageRotation.90cw", {}], ["file.saveACopy", {"path": path("in/a.png")}]]},
             {"name": "Calls bad", "steps": [["actions.play", {"action": "Bad"}]]},
             {"name": "Bad", "steps": [["layer.delete", {"layer": 999_999}]]},
             {"name": "Loop", "steps": [["actions.play", {"action": "Loop"}]]},
@@ -765,7 +817,9 @@ mod batch_action_set_tests {
         std::fs::write(dir.join("actions.json"), set.to_string()).unwrap();
         let batch = |action: &str| invoke(&["batch", "--actions", &path("actions.json"), "--action", action, "--in", &path("in"), "--out", &path(action)]);
 
+        let original = std::fs::read(path("in/a.png")).unwrap();
         let (code, stdout, stderr) = batch("Outer");
+        assert_eq!(std::fs::read(path("in/a.png")).unwrap(), original);
         assert_eq!(code, 0, "{stdout}{stderr}");
         for name in ["a", "b"] {
             let (code, info, stderr) = invoke(&["info", &path(&format!("Outer/{name}.png")), "--compact"]);

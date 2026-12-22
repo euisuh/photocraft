@@ -20,6 +20,7 @@
 
 - [Overview](formats/overview.md)
 - [PSD and PSB](formats/psd-psb.md)
+- [PSD compatibility dashboard](formats/psd-compatibility.md)
 - [Raster formats](formats/raster-formats.md)
 - [SVG](formats/svg.md)
 - [Affinity documents](formats/affinity.md)

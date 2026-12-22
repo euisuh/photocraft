@@ -7,7 +7,7 @@
 //! change them with `prefs.get` / `prefs.set`); this module only edits a working copy in a dialog
 //! and commits it with those commands on Apply or OK.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use egui::{Color32, RichText, Sense, vec2};
 use photocraft_doc::DocId;
@@ -36,6 +36,7 @@ pub struct Runtime {
     autosaved: HashMap<DocId, u64>,
     /// Queued writes must not masquerade as durable snapshots.
     autosave_pending: HashMap<DocId, u64>,
+    autosave_sessions: HashSet<DocId>,
     recovery_started: bool,
     recovery_discovery: Option<(JobId, std::sync::mpsc::Receiver<Vec<crate::Recoverable>>)>,
     recovery_queue: VecDeque<crate::Recoverable>,
@@ -331,9 +332,10 @@ fn finish_recovery(app: &mut PhotocraftApp, key: &str, v: &Value) {
         return;
     };
     // Track the admitted snapshot's revision, even if another job has already edited it.
-    app.prefs_rt.autosaved.insert(id, revision);
-    if let Some(adopt) = app.services.adopt_autosave.as_mut() {
-        adopt(id.0, key);
+    let adoption = app.services.adopt_autosave.as_mut().map_or(Ok(()), |adopt| adopt(id.0, key));
+    if adoption.is_ok() {
+        app.prefs_rt.autosave_sessions.insert(id);
+        app.prefs_rt.autosaved.insert(id, revision);
     }
     if v.get("firstDocument").and_then(Value::as_bool) == Some(true) {
         app.ui.chrome.home = None;
@@ -342,6 +344,9 @@ fn finish_recovery(app: &mut PhotocraftApp, key: &str, v: &Value) {
     let template = "Recovered {name}";
     app.ui.status = crate::i18n::fmt(tl!(template), &[("name", &name)]);
     app.ui.status_error = false;
+    if let Err(error) = adoption {
+        crate::notices::error(app, format!("Recovered {name}, but could not take over its autosave: {error}"));
+    }
 }
 
 /// Recovery uses the existing job polling/progress/cancel path. Its successful result adopts
@@ -696,8 +701,7 @@ fn autosave(app: &mut PhotocraftApp) {
     let now = crate::gpu_canvas::now_ms();
     // Saved or closed documents drop their recovery data.
     let live: HashMap<DocId, bool> = app.session.documents().iter().map(|d| (d.doc.id, d.is_dirty())).collect();
-    let mut stale: Vec<DocId> = app.prefs_rt.autosaved.keys().filter(|id| live.get(id) != Some(&true)).copied().collect();
-    stale.extend(app.prefs_rt.autosave_pending.keys().filter(|id| live.get(*id) != Some(&true) && !app.prefs_rt.autosaved.contains_key(*id)).copied());
+    let stale: Vec<_> = app.prefs_rt.autosave_sessions.extract_if(|id| live.get(id) != Some(&true)).collect();
     for id in stale {
         app.prefs_rt.autosaved.remove(&id);
         app.prefs_rt.autosave_pending.remove(&id);
@@ -726,6 +730,7 @@ fn autosave(app: &mut PhotocraftApp) {
         .collect();
     for (doc, rev, path) in jobs {
         if let Some(save) = app.services.autosave.as_mut() {
+            app.prefs_rt.autosave_sessions.insert(doc.id);
             match save(&doc, rev, path.as_deref()) {
                 Ok(()) => {
                     if app.services.autosave_results.is_some() {
@@ -3974,7 +3979,10 @@ mod tests {
             recover: Some(Box::new(move || {
                 ["a", "b"].map(|key| crate::Recoverable { key: key.into(), name: "R".into(), path: None, load: Box::new(move || Ok(doc())) }).into()
             })),
-            adopt_autosave: Some(Box::new(move |id: u64, key: &str| l3.lock().unwrap().push(format!("adopt {id} {key}")))),
+            adopt_autosave: Some(Box::new(move |id: u64, key: &str| {
+                l3.lock().unwrap().push(format!("adopt {id} {key}"));
+                Ok(())
+            })),
             ..Default::default()
         };
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);

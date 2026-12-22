@@ -56,7 +56,7 @@ fn deferred_recovery_preserves_pixels_and_metadata_until_the_adopted_entry_is_di
     let restored = std::thread::spawn(pending.load).join().unwrap().unwrap();
     assert_eq!(restored, doc);
     assert_eq!(restored.layers[0].surface().unwrap().pixel(1, 2), vec![1.0, 0.0, 0.0, 1.0]);
-    services.adopt_autosave.as_mut().unwrap()(restored.id.0, &pending.key);
+    services.adopt_autosave.as_mut().unwrap()(restored.id.0, &pending.key).unwrap();
     assert_eq!(list_recovery(&dir), vec![entry.clone()], "loading and adopting retain the recovery files");
 
     services.discard_autosave.as_mut().unwrap()(restored.id.0);
@@ -64,5 +64,17 @@ fn deferred_recovery_preserves_pixels_and_metadata_until_the_adopted_entry_is_di
     assert!(list_recovery(&dir).is_empty());
     assert!(!entry.bundle.exists());
     assert!(!dir.join(format!("{}.json", pending.key)).exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_sweeps_even_when_recovery_discovery_is_unused() {
+    let (dir, _, _) = snapshot("maintenance");
+    let lock = dir.join("discarded.lock");
+    std::fs::File::create(&lock).unwrap();
+    let services = recovery_services(Some(dir.clone()));
+    drop(services);
+    assert!(!lock.exists());
+    assert_eq!(list_recovery(&dir).len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }

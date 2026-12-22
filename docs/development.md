@@ -609,3 +609,7 @@ PHOTOCRAFT_FIDELITY_REPORT="$PWD/psd-fidelity.html" cargo test --release --locke
 
 The report uses the same CPU compositor, merged-image and thumbnail comparisons, and
 pass criteria as the corpus test. The group column follows the corpus directory layout.
+
+`cargo xtask perf --update-baseline` refuses to replace the baseline when the
+one-minute load average exceeds available CPU cores at a recorded sample.
+Nightly runs use quick mode Monday through Saturday and full mode on Sunday.

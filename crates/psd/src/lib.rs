@@ -46,6 +46,8 @@ pub mod ase;
 pub mod atn;
 pub mod blend;
 pub mod builder;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod check;
 pub mod compression;
 pub mod descriptor;
 pub mod error;

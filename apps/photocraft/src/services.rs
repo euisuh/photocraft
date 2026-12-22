@@ -351,7 +351,13 @@ fn with_store<R>(store: &SharedRecovery, f: impl FnOnce(&mut RecoveryStore) -> R
 /// directory, so autosaves fail and nothing is recovered). Recovered documents keep their entries
 /// until a newer autosave replaces them or they're saved or closed (see [`RecoveryStore`]).
 fn recovery_services(dir: Option<PathBuf>) -> Services {
-    let store = dir.map(RecoveryStore::new);
+    let store = dir.map(|dir| {
+        let mut store = RecoveryStore::new(dir);
+        if let Err(error) = store.sweep_background() {
+            eprintln!("Cannot start autosave cleanup: {error}");
+        }
+        store
+    });
     let mut discover = store.as_ref().map(RecoveryStore::discovery);
     let store: SharedRecovery = Rc::new(RefCell::new(store));
     let (s1, s2, s4) = (store.clone(), store.clone(), store.clone());
@@ -376,9 +382,7 @@ fn recovery_services(dir: Option<PathBuf>) -> Services {
                 })
                 .collect()
         })),
-        adopt_autosave: Some(Box::new(move |id: u64, key: &str| {
-            let _ = with_store(&store, |s| s.adopt(id, key));
-        })),
+        adopt_autosave: Some(Box::new(move |id: u64, key: &str| with_store(&store, |s| s.adopt(id, key).map_err(|e| e.to_string()))?)),
         ..Default::default()
     }
 }

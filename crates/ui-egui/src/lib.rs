@@ -402,7 +402,7 @@ pub type RecoverFn = Box<dyn FnMut() -> Vec<Recoverable> + Send>;
 pub type PhotoshopShortcutsFn = Box<dyn FnMut() -> Option<(String, String)>>;
 /// A recovered document (by `DocId` value, once open) takes over its recovery entry (by key):
 /// its autosaves replace the entry, and saving or closing it drops the entry.
-pub type AdoptAutosaveFn = Box<dyn FnMut(u64, &str)>;
+pub type AdoptAutosaveFn = Box<dyn FnMut(u64, &str) -> Result<(), String>>;
 
 /// A recovery entry [`RecoverFn`] found; its loader owns only the data it needs to read.
 pub struct Recoverable {

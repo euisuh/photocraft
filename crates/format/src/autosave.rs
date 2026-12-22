@@ -36,6 +36,10 @@ pub struct RecoveryInfo {
     pub revision: u64,
 }
 
+const MAX_SIDECAR_BYTES: u64 = 64 * 1024;
+// JSON escaping can expand each source byte to six bytes.
+const MAX_SIDECAR_FIELD_BYTES: usize = 4096;
+
 /// One recoverable document found by [`list_recovery`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecoveryEntry {
@@ -110,8 +114,8 @@ impl Autosaver {
     pub fn request_checked(&self, snapshot: Arc<Document>, revision: u64, original_path: Option<String>, opts: SaveOptions) -> std::result::Result<(), String> {
         let info = RecoveryInfo {
             key: self.key.clone(),
-            document_name: snapshot.name.clone(),
-            original_path,
+            document_name: snapshot.name[..snapshot.name.floor_char_boundary(MAX_SIDECAR_FIELD_BYTES)].to_owned(),
+            original_path: original_path.filter(|path| path.len() <= MAX_SIDECAR_FIELD_BYTES),
             saved_at: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
             revision,
         };
@@ -169,7 +173,11 @@ fn worker(rx: Receiver<Job>, bundle: PathBuf, sidecar: PathBuf, last: Arc<Mutex<
         let r = (|| {
             std::fs::create_dir_all(&bundle)?;
             let stats = writer.save_dir(&job.snapshot, &bundle, &job.opts)?;
-            write_atomic(&sidecar, &serde_json::to_vec_pretty(&job.info)?)?;
+            let metadata = serde_json::to_vec_pretty(&job.info)?;
+            if metadata.len() as u64 > MAX_SIDECAR_BYTES {
+                return Err(FormatError::LimitExceeded("recovery sidecar exceeds 64 KiB".into()));
+            }
+            write_atomic(&sidecar, &metadata)?;
             Ok(stats)
         })();
         if let Ok(mut results) = completed.lock() {
@@ -190,20 +198,8 @@ pub fn list_recovery(recovery_dir: &Path) -> Vec<RecoveryEntry> {
     };
     for e in rd.flatten() {
         let p = e.path();
-        if p.extension().is_some_and(|x| x == "json")
-            && let Some(bytes) = read_sidecar(&p)
-            && let Ok(info) = serde_json::from_slice::<RecoveryInfo>(&bytes)
-            && sanitize(&info.key) == info.key
-            && p.file_stem().is_some_and(|stem| *stem == *info.key)
-        {
-            let bundle = recovery_dir.join(format!("{}.pcraft", info.key));
-            if std::fs::symlink_metadata(&bundle).is_ok_and(|m| m.is_dir())
-                && std::fs::symlink_metadata(bundle.join(crate::store::MANIFEST)).is_ok_and(|m| m.is_file())
-            {
-                out.push(RecoveryEntry { info, bundle });
-            }
-        } else if e.file_type().is_ok_and(|ft| ft.is_dir())
-            && let Some(entry) = sidecarless_entry(recovery_dir, &p)
+        if e.file_type().is_ok_and(|ft| ft.is_dir())
+            && let Some(entry) = bundle_entry(recovery_dir, &p)
         {
             out.push(entry);
         }
@@ -213,9 +209,8 @@ pub fn list_recovery(recovery_dir: &Path) -> Vec<RecoveryEntry> {
 }
 
 fn read_sidecar(path: &Path) -> Option<Vec<u8>> {
-    const MAX_BYTES: u64 = 64 * 1024;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
+    if !meta.is_file() || meta.len() > MAX_SIDECAR_BYTES {
         return None;
     }
     #[cfg(unix)]
@@ -229,20 +224,26 @@ fn read_sidecar(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= MAX_BYTES).then_some(bytes)
+    file.take(MAX_SIDECAR_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_SIDECAR_BYTES).then_some(bytes)
 }
 
-/// A committed `<key>.pcraft` bundle (its manifest is written last) whose sidecar was never
-/// published, e.g. a crash during a document's first autosave. The metadata is rebuilt from the
-/// manifest (read like a load reads it) and its modification time. Incomplete bundles (no
-/// readable manifest) and bundles with anything at the sidecar's path are not entries.
-fn sidecarless_entry(recovery_dir: &Path, bundle: &Path) -> Option<RecoveryEntry> {
+/// Prefer a valid sidecar and fall back to the committed manifest if metadata was lost.
+fn bundle_entry(recovery_dir: &Path, bundle: &Path) -> Option<RecoveryEntry> {
+    if !std::fs::symlink_metadata(bundle).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
     let key = bundle.file_name()?.to_str()?.strip_suffix(".pcraft")?;
-    if key.is_empty() || sanitize(key) != key || std::fs::symlink_metadata(recovery_dir.join(format!("{key}.json"))).is_ok() {
+    if key.is_empty() || sanitize(key) != key {
         return None;
     }
     let meta = std::fs::symlink_metadata(bundle.join(crate::store::MANIFEST)).ok().filter(|m| m.is_file())?;
+    if let Some(bytes) = read_sidecar(&recovery_dir.join(format!("{key}.json")))
+        && let Ok(info) = serde_json::from_slice::<RecoveryInfo>(&bytes)
+        && info.key == key
+    {
+        return Some(RecoveryEntry { info, bundle: bundle.to_path_buf() });
+    }
     let source = crate::store::DirSource { root: bundle.to_path_buf() };
     let manifest = crate::store::read_manifest(&source, &crate::LoadOptions::default()).ok()?;
     let saved_at = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
@@ -260,13 +261,47 @@ pub fn discard_recovery(recovery_dir: &Path, entry: &RecoveryEntry) -> Result<()
     remove_entry(recovery_dir, &entry.info.key)
 }
 
-// Keep lock files in place so two processes always lock the same inode.
+// An opener can race the sweep's unlink. Verify identity after acquiring the lock
+// so a stale descriptor never grants access to the entry.
 #[cfg(not(target_arch = "wasm32"))]
-fn lock_entry(dir: &Path, key: &str) -> std::io::Result<std::fs::File> {
-    std::fs::create_dir_all(dir)?;
-    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(format!("{key}.lock")))?;
+fn lock_entry(dir: &Path, key: &str, create: bool) -> std::io::Result<std::fs::File> {
+    if create {
+        std::fs::create_dir_all(dir)?;
+    }
+    let path = dir.join(format!("{key}.lock"));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let lock = options.open(&path)?;
     lock.try_lock().map_err(std::io::Error::from)?;
+    if !same_lock(&lock, &path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "recovery lock changed during acquisition"));
+    }
     Ok(lock)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn same_lock(lock: &std::fs::File, path: &Path) -> bool {
+    use same_file::Handle;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && lock.try_clone().and_then(Handle::from_file).is_ok_and(|open| Handle::from_path(path).is_ok_and(|current| open == current))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn missing(path: PathBuf) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_unused_lock(dir: &Path, key: &str, lock: &std::fs::File) {
+    let path = dir.join(format!("{key}.lock"));
+    if missing(dir.join(format!("{key}.pcraft"))) && missing(dir.join(format!("{key}.json"))) && same_lock(lock, &path) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// The crash-recovery autosaves of one app session, keyed by document id (the `DocId` value).
@@ -299,17 +334,28 @@ impl RecoveryStore {
         RecoveryStore { dir, session, savers: HashMap::new(), adopted: HashMap::new(), cleanup: Vec::new(), next_key: 0, claims: Arc::default() }
     }
 
+    /// Queue startup maintenance independently of recovery discovery.
+    pub fn sweep_background(&mut self) -> std::io::Result<()> {
+        let dir = self.dir.clone();
+        let job = std::thread::Builder::new().name("autosave-sweep".into()).spawn(move || sweep_orphans(&dir, ORPHAN_AGE))?;
+        self.cleanup.push(job);
+        Ok(())
+    }
+
     /// Prepare background discovery. Claim available entries before another store can adopt them.
     pub fn discovery(&self) -> impl FnMut() -> Vec<RecoveryEntry> + Send + 'static {
         let dir = self.dir.clone();
         let claims = self.claims.clone();
         move || {
-            sweep_orphans(&dir, ORPHAN_AGE);
             list_recovery(&dir)
                 .into_iter()
                 .filter(|entry| {
                     let key = &entry.info.key;
-                    let Ok(lock) = lock_entry(&dir, key) else { return false };
+                    let Ok(lock) = lock_entry(&dir, key, true) else { return false };
+                    if !std::fs::symlink_metadata(entry.bundle.join(crate::store::MANIFEST)).is_ok_and(|m| m.is_file()) {
+                        remove_unused_lock(&dir, key, &lock);
+                        return false;
+                    }
                     claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone(), lock);
                     true
                 })
@@ -326,17 +372,22 @@ impl RecoveryStore {
 
     /// Document `doc_id` was opened from the recovery entry `key`: its autosaves now replace that
     /// entry, and [`discard`](Self::discard) removes it.
-    pub fn adopt(&mut self, doc_id: u64, key: &str) {
+    pub fn adopt(&mut self, doc_id: u64, key: &str) -> std::io::Result<()> {
         let key = sanitize(key);
-        if self.adopted.values().any(|existing| existing == &key) || self.savers.values().any(|saver| saver.key == key) {
-            return;
+        if self.adopted.contains_key(&doc_id)
+            || self.savers.contains_key(&doc_id)
+            || self.adopted.values().any(|existing| existing == &key)
+            || self.savers.values().any(|saver| saver.key == key)
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "recovery entry or document already has a recovery session"));
         }
         let mut claims = self.claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !claims.contains_key(&key) {
-            let Ok(lock) = lock_entry(&self.dir, &key) else { return };
+            let lock = lock_entry(&self.dir, &key, true)?;
             claims.insert(key.clone(), lock);
         }
         self.adopted.insert(doc_id, key);
+        Ok(())
     }
 
     /// Queue an autosave of `doc` (returns immediately; see [`Autosaver::request`]).
@@ -355,7 +406,7 @@ impl RecoveryStore {
                 } else {
                     self.next_key += 1;
                     let key = format!("doc-{}-{id}-{}", self.session, self.next_key);
-                    let lock = lock_entry(&self.dir, &key).map_err(|e| e.to_string())?;
+                    let lock = lock_entry(&self.dir, &key, true).map_err(|e| e.to_string())?;
                     self.claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone(), lock);
                     key
                 };
@@ -449,6 +500,13 @@ fn sweep_orphans(recovery_dir: &Path, min_age: std::time::Duration) {
         let Ok(ft) = e.file_type() else { continue };
         let path = e.path();
         if ft.is_file() {
+            if let Some(key) = path.file_stem().and_then(|stem| stem.to_str())
+                && path.extension().is_some_and(|ext| ext == "lock")
+                && sanitize(key) == key
+                && let Ok(lock) = lock_entry(recovery_dir, key, false)
+            {
+                remove_unused_lock(recovery_dir, key, &lock);
+            }
             sweep_temp_file(&path, min_age);
             continue;
         }
@@ -460,14 +518,11 @@ fn sweep_orphans(recovery_dir: &Path, min_age: std::time::Duration) {
         if key.is_empty() || sanitize(key) != key {
             continue;
         }
-        let Ok(_lock) = lock_entry(recovery_dir, key) else { continue };
-        let parts = [path.clone(), path.join("tiles"), path.join("blobs")];
-        let missing = |p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        if parts.iter().all(|p| untouched_for(p, min_age, true))
-            && missing(recovery_dir.join(format!("{key}.json")))
-            && missing(path.join(crate::store::MANIFEST))
-        {
+        let Ok(lock) = lock_entry(recovery_dir, key, true) else { continue };
+        let parts = [path.clone(), path.join("tiles"), path.join("blobs"), path.join("composite")];
+        if parts.iter().all(|p| untouched_for(p, min_age, true)) && missing(recovery_dir.join(format!("{key}.json"))) && incomplete_manifest(&path) {
             let _ = std::fs::remove_dir_all(&path);
+            remove_unused_lock(recovery_dir, key, &lock);
             continue;
         }
         for dir in parts {
@@ -495,6 +550,19 @@ fn sweep_temp_file(path: &Path, min_age: std::time::Duration) {
     if pid != std::process::id() && untouched_for(path, min_age, false) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn incomplete_manifest(bundle: &Path) -> bool {
+    let path = bundle.join(crate::store::MANIFEST);
+    if missing(path.clone()) {
+        return true;
+    }
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let source = crate::store::DirSource { root: bundle.to_path_buf() };
+    matches!(crate::store::read_manifest(&source, &crate::LoadOptions::default()), Err(FormatError::Json(e)) if e.is_eof() || e.is_syntax())
 }
 
 /// Whether `path` was last modified at least `min_age` ago. Unreadable times count as recent;
@@ -556,15 +624,17 @@ mod tests {
         let entry = list_recovery(&dir).pop().unwrap();
         let mut second = RecoveryStore::new(&dir);
         assert!(second.discovery()().is_empty());
-        second.adopt(1, &entry.info.key);
+        assert!(second.adopt(1, &entry.info.key).is_err());
         second.discard(1).unwrap();
         assert!(entry.bundle.exists());
 
         drop(first);
         assert_eq!(second.discovery()(), vec![entry.clone()]);
-        second.adopt(1, &entry.info.key);
+        second.adopt(1, &entry.info.key).unwrap();
         second.discard(1).unwrap();
         assert!(!entry.bundle.exists());
+        sweep_orphans(&dir, ORPHAN_AGE);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         drop(second);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -577,6 +647,27 @@ mod tests {
         std::fs::File::create(&oversized).unwrap().set_len(65_537).unwrap();
         assert!(read_sidecar(&dir.join("directory.json")).is_none());
         assert!(read_sidecar(&oversized).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_autosave_metadata_does_not_hide_the_bundle() {
+        use photocraft_doc::{ColorMode, SampleType, Size};
+        let dir = std::env::temp_dir().join(format!("pcraft-long-name-{}", std::process::id()));
+        let name = "\u{1f600}\u{0001}".repeat(16_000);
+        let doc = Arc::new(Document::new(&name, Size::new(1, 1), ColorMode::Rgb, SampleType::U8));
+        let saver = Autosaver::new(&dir, "long");
+        saver.request(doc.clone(), 9, Some("x".repeat(70_000)), SaveOptions::default());
+        assert!(saver.flush().unwrap().is_ok());
+        let entry = list_recovery(&dir).pop().unwrap();
+        assert_eq!(entry.info.revision, 9);
+        assert!(name.starts_with(&entry.info.document_name));
+        assert!(entry.info.original_path.is_none());
+
+        std::fs::write(dir.join("long.json"), vec![b'x'; 65_537]).unwrap();
+        let entry = list_recovery(&dir).pop().unwrap();
+        assert_eq!(entry.info.document_name, name);
+        assert_eq!(recover(&entry).unwrap(), *doc);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -378,7 +378,10 @@ fn check_file(name: &str, bytes: &[u8], metrics: &mut Option<(&'static str, f32,
 fn run_oracle(src: &Source) {
     let root = locate(src);
     let files = files_in(&root);
-    let report_path = (src.dir == PHOTOSHOP.dir).then(|| std::env::var_os("PHOTOCRAFT_FIDELITY_REPORT")).flatten();
+    let report_path = std::env::var_os("PHOTOCRAFT_FIDELITY_REPORT_DIR").and_then(|dir| {
+        let name = Path::new(src.dir).file_name()?.to_str()?;
+        Some(PathBuf::from(dir).join(format!("psd-fidelity-{name}.html")))
+    });
     let mut report = report_path.as_ref().map(|_| String::new());
     BLOCK_ERRORS.with(|b| b.borrow_mut().clear());
     let mut groups: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
@@ -408,8 +411,14 @@ fn run_oracle(src: &Source) {
                 Outcome::Error => "Error",
             };
             let (metric, error, bad) = metrics.map_or_else(|| ("", String::new(), String::new()), |(m, e, b)| (m, format!("{e:.6}"), format!("{b:.2}")));
-            writeln!(report, "<tr><td>{}</td><td>{}</td><td>{status}</td><td>{metric}</td><td>{error}</td><td>{bad}</td></tr>", html(&group), html(&name))
-                .unwrap();
+            let roundtrip = rt.map_or_else(|| "—".into(), |delta| format!("{delta:.6}"));
+            writeln!(
+                report,
+                "<tr><td>{}</td><td>{}</td><td>{status}</td><td>{metric}</td><td>{error}</td><td>{bad}</td><td>{roundtrip}</td></tr>",
+                html(&group),
+                html(&name)
+            )
+            .unwrap();
         }
         let g = groups.entry(group).or_default();
         g.1 += 1;
@@ -453,14 +462,22 @@ fn run_oracle(src: &Source) {
     assert!(pass >= src.pass_floor, "{label}: oracle pass count {pass} fell below the floor {}", src.pass_floor);
     assert!(rt_same >= src.roundtrip_floor, "{label}: export round trip {rt_same} fell below the floor {}: {rt_diff:?}", src.roundtrip_floor);
     if let (Some(path), Some(rows)) = (report_path, report) {
+        let group_rows: String =
+            groups.iter().map(|(group, (pass, total))| format!("<tr><td>{}</td><td>{pass}</td><td>{total}</td></tr>", html(group))).collect();
         std::fs::write(path, format!(
             "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">
 <title>PhotoCraft PSD fidelity</title><h1>PhotoCraft PSD fidelity</h1>
-<p>{pass} of {} Photoshop oracle files pass.</p>
-<p>Compared with the embedded Photoshop composite or thumbnail using the <a href=\"https://github.com/storytold/photocraft/blob/main/crates/io/tests/corpus.rs\">corpus test metrics</a>.
+<p><a href=\"formats/psd-compatibility.html\">Compatibility overview</a></p>
+<p>{pass} of {} files pass in the {}.</p>
+<p>Compared with the embedded composite or thumbnail using the <a href=\"https://github.com/storytold/photocraft/blob/main/crates/io/tests/corpus.rs\">corpus test metrics</a>.
 Errors are in normalized pixel units; the bad-pixel threshold is 2/255 for merged composites and 24/255 for thumbnails.</p>
-<table><thead><tr><th>Group</th><th>File</th><th>Result</th><th>Error metric</th><th>Error</th><th>Bad pixels (%)</th></tr></thead><tbody>{rows}</tbody></table></html>",
-            files.len()
+<h2>By feature group</h2>
+<table><thead><tr><th>Group</th><th>Passed</th><th>Tested</th></tr></thead><tbody>{group_rows}</tbody></table>
+<h2>By file</h2>
+<p>Round-trip error compares the CPU composite before export and after re-import.</p>
+<table><thead><tr><th>Group</th><th>File</th><th>Result</th><th>Error metric</th><th>Error</th><th>Bad pixels (%)</th><th>Round-trip error</th></tr></thead><tbody>{rows}</tbody></table></html>",
+            files.len(),
+            html(src.label),
         )).unwrap();
     }
 }

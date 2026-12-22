@@ -28,6 +28,8 @@
 </p>
 
 <p align="center">
+  <a href="https://storytold.github.io/photocraft/editor/">Try it in the browser</a> ·
+  <a href="https://storytold.github.io/photocraft/">Docs</a> ·
   <a href="https://getartcraft.com/apps/photocraft"><b>PhotoCraft on getartcraft.com</b></a> ·
   <a href="https://getartcraft.com/">ArtCraft</a> ·
   <a href="https://getartcraft.com/apps">All Crafting Apps</a>
@@ -263,7 +265,8 @@ cargo test --workspace                           # the test suite
 Use the standalone checker to verify lossless parsing and serialization of PSD or PSB files.
 
 ```sh
-cargo run --release -p photocraft-psd --bin psd-check -- image.psd large.psb
+photocraft-cli check image.psd
+cargo run --release -p photocraft-psd --bin psd-check -- --max-bytes 268435456 image.psd large.psb
 ```
 
 The checker leaves inputs untouched and exits nonzero on parse or serialization errors or any byte difference.
@@ -388,6 +391,10 @@ RISC-V (riscv64): `photocraft-<ver>-linux-riscv64.tar.gz` only, built against Ub
 | x86_64 | `photocraft-<ver>-freebsd-x86_64.tar.gz` |
 
 ### Web (WebAssembly)
+
+The [browser editor](https://storytold.github.io/photocraft/editor/) uses the latest stable release.
+See the [PSD compatibility dashboard](https://storytold.github.io/photocraft/formats/psd-compatibility.html)
+for rendering and export round-trip results across the Photoshop, psd-tools, and ag-psd samples.
 
 | Build | File | Notes |
 |---|---|---|

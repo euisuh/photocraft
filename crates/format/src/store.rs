@@ -560,13 +560,13 @@ fn write_bundle_file(root: &Path, path: &Path, data: &[u8]) -> Result<()> {
         }
         validate_bundle_file(root, path)?;
         file.write_all(data)?;
-        file.sync_all()?;
-        drop(file);
-        match std::fs::metadata(path) {
-            Ok(metadata) => std::fs::set_permissions(&tmp, metadata.permissions())?,
+        match crate::atomic::publish_permissions(path) {
+            Ok(permissions) => file.set_permissions(permissions)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        file.sync_all()?;
+        drop(file);
         // Recheck the parent and target just before publishing. rename replaces a symlink
         // itself, never its referent, even if one appears after this check.
         validate_bundle_file(root, path)?;

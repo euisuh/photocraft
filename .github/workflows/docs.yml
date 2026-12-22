@@ -3,12 +3,6 @@ name: Documentation
 on:
   push:
     branches: [main]
-    paths:
-      - "book/**"
-      - "docs/**"
-      - "README.md"
-      - "SECURITY.md"
-      - ".github/workflows/docs.yml"
   pull_request:
     paths:
       - "book/**"
@@ -31,13 +25,13 @@ concurrency:
 
 jobs:
   build:
-    timeout-minutes: 45
+    timeout-minutes: 90
     name: mdBook build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
+          ref: ${{ github.event_name == 'release' && 'refs/heads/main' || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Install mdBook
@@ -46,32 +40,34 @@ jobs:
         run: mdbook build book
 
       - uses: Swatinem/rust-cache@v2
-        if: github.repository == 'storytold/photocraft' && github.event_name != 'pull_request'
+        if: github.repository == 'storytold/photocraft' && (github.ref == 'refs/heads/main' || github.event_name == 'release') && github.event_name != 'pull_request'
         with:
           key: fidelity-site
       - name: Build PSD fidelity report
-        continue-on-error: true
-        if: github.repository == 'storytold/photocraft' && github.event_name != 'pull_request'
+        if: github.repository == 'storytold/photocraft' && (github.ref == 'refs/heads/main' || github.event_name == 'release') && github.event_name != 'pull_request'
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-          PHOTOCRAFT_FIDELITY_REPORT: ${{ github.workspace }}/book/output/psd-fidelity.html
+          PHOTOCRAFT_FIDELITY_REPORT_DIR: ${{ github.workspace }}/book/output
         run: |
-          cargo xtask corpus --photoshop
-          cargo test --release --locked -p photocraft-io --features corpus --test corpus photoshop_oracle_corpus
+          cargo xtask corpus --photoshop --psd --psd-tools
+          cargo test --release --locked -p photocraft-io --features corpus --test corpus oracle
+          for name in photoshop psd psd-tools; do
+            test -s "book/output/psd-fidelity-$name.html"
+          done
       - name: Stage the browser release
-        continue-on-error: true
-        if: github.repository == 'storytold/photocraft' && github.event_name != 'pull_request'
+        if: github.repository == 'storytold/photocraft' && (github.ref == 'refs/heads/main' || github.event_name == 'release') && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        shell: bash
         run: |
-          tag=${RELEASE_TAG:-$(gh release view --json tagName --jq .tagName)}
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           version=${tag#v}
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           archive="photocraft-web-$version.zip"
           bundle="photocraft-web-$version"
           stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
           gh release download "$tag" --dir "$stage" --pattern "$archive" --pattern SHA256SUMS.txt
           (
             cd "$stage"
@@ -81,13 +77,13 @@ jobs:
           )
           mv "$stage/$bundle" book/output/editor
       - uses: actions/upload-pages-artifact@v3
-        if: github.repository == 'storytold/photocraft' && github.event_name != 'pull_request'
+        if: github.repository == 'storytold/photocraft' && (github.ref == 'refs/heads/main' || github.event_name == 'release') && github.event_name != 'pull_request'
         with:
           path: book/output
 
   deploy:
     needs: build
-    if: github.repository == 'storytold/photocraft' && github.event_name != 'pull_request'
+    if: github.repository == 'storytold/photocraft' && (github.ref == 'refs/heads/main' || github.event_name == 'release') && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       pages: write

@@ -98,6 +98,9 @@ pub struct ActionState {
     /// Bumped whenever `list` changes, so the preset store can skip unchanged writes.
     #[serde(skip)]
     pub rev: u64,
+    /// Batch outputs are written only by the batch runner.
+    #[serde(skip)]
+    pub batch_playback: bool,
 }
 
 impl ActionState {
@@ -126,6 +129,11 @@ pub fn replayable(id: &str) -> bool {
 /// instead.
 pub fn shell_save_command(id: &str) -> bool {
     matches!(id, "file.save" | "file.saveAs" | "file.saveACopy")
+}
+
+/// Recorded steps superseded by the batch destination or inapplicable to headless output.
+pub fn skip_batch_step(id: &str) -> bool {
+    shell_save_command(id) || shell_view_command(id) || id == "file.export.quickExport"
 }
 
 /// View-only menu commands recorded by the desktop shell. Headless playback reports
@@ -311,6 +319,9 @@ fn run_recorded(s: &mut Session, action: &Action, from: usize) -> (u64, Option<V
     let mut ran = 0u64;
     let mut failed = None;
     for (i, (id, params)) in action.enabled_steps().skip_while(|(i, _)| *i < from) {
+        if s.actions.batch_playback && skip_batch_step(id) {
+            continue;
+        }
         if let Some(auth) = s.authorize
             && let Err(e) = auth(id, params)
         {

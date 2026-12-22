@@ -231,11 +231,23 @@ impl PsdFile {
 
     /// Serializes the file.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = self.serialize_prefix(self.image_data.data.len())?;
+        out.put(&self.image_data.data);
+        Ok(out)
+    }
+
+    /// Writes the encoded file to a sink without copying the merged pixels into a second buffer.
+    pub fn write_to(&self, mut output: impl std::io::Write) -> std::io::Result<()> {
+        let prefix = self.serialize_prefix(0).map_err(std::io::Error::other)?;
+        output.write_all(&prefix)?;
+        drop(prefix);
+        output.write_all(&self.image_data.data)
+    }
+
+    fn serialize_prefix(&self, extra_capacity: usize) -> Result<Vec<u8>> {
         let v = self.header.version;
         let psb = v.is_psb();
-        // Reserve the pixel data up front: appending it to an empty Vec reallocates and copies
-        // repeatedly. Everything else (headers, resources, records) is small by comparison.
-        let hint = self.layer_info.as_ref().map_or(0, LayerInfo::channel_data_len).saturating_add(self.image_data.data.len());
+        let hint = self.layer_info.as_ref().map_or(0, LayerInfo::channel_data_len).saturating_add(extra_capacity);
         let mut out = Vec::new();
         out.try_reserve(hint).map_err(|_| PsdError::LimitExceeded("not enough memory to serialize the file"))?;
         self.header.write(&mut out);
@@ -289,7 +301,6 @@ impl PsdFile {
         out.end_len(at, psb)?;
 
         out.put_u16(self.image_data.compression.as_u16());
-        out.put(&self.image_data.data);
         Ok(out)
     }
 

@@ -45,7 +45,7 @@ pub trait AtomicFs {
     /// Flush a directory entry change (Unix); a no-op elsewhere.
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
     /// Copy the destination's permissions onto the temporary file, so replacing a file keeps its
-    /// mode. Return `NotFound` for a new destination.
+    /// mode. Apply the creation mode for a new destination if needed.
     fn copy_permissions(&self, from: &Path, to: &Path) -> io::Result<()>;
 }
 
@@ -88,8 +88,7 @@ impl AtomicFs for RealFs {
         }
     }
     fn copy_permissions(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let perms = std::fs::metadata(from)?.permissions();
-        std::fs::set_permissions(to, perms)
+        std::fs::set_permissions(to, publish_permissions(from)?)
     }
 }
 
@@ -206,6 +205,23 @@ pub fn atomic_write_with_progress(fs: &dyn AtomicFs, retry: RenameRetry, path: &
     // the save as failed, so it is best effort.
     let _ = fs.sync_dir(&dir);
     Ok(())
+}
+
+// An empty sibling gets the directory's creation mode through the kernel without
+// temporarily changing the process-wide umask or exposing the save's contents.
+pub(crate) fn publish_permissions(target: &Path) -> io::Result<std::fs::Permissions> {
+    match std::fs::metadata(target) {
+        Ok(metadata) => Ok(metadata.permissions()),
+        #[cfg(unix)]
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let probe = target.with_file_name(temp_name("mode"));
+            let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe)?;
+            let permissions = file.metadata().map(|metadata| metadata.permissions());
+            std::fs::remove_file(probe)?;
+            permissions
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub(crate) fn private_temp_file(path: &Path) -> io::Result<std::fs::File> {

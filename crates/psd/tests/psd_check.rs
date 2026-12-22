@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use photocraft_psd::{PixelData, PsdBuilder};
+use photocraft_psd::{PixelData, PsdBuilder, PsdFile};
 
 #[test]
 fn checks_all_inputs_without_rewriting_them() {
@@ -17,6 +17,27 @@ fn checks_all_inputs_without_rewriting_them() {
     let success = run().arg(&valid).output().unwrap();
     assert!(success.status.success());
     assert!(String::from_utf8_lossy(&success.stdout).contains("byte-identical"));
+    let limited = run().args(["--max-bytes", "1"]).arg(&valid).output().unwrap();
+    assert_eq!(limited.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&limited.stderr).contains("1-byte limit"));
+
+    // The standalone writer normalizes an empty layer info section to length zero.
+    let mut flat = PsdFile::from_bytes(&bytes).unwrap();
+    flat.resources.clear();
+    flat.layer_info = None;
+    flat.global_layer_mask = None;
+    flat.global_blocks.clear();
+    let mut noncanonical = flat.to_bytes().unwrap();
+    let section = 26 + 4 + 4;
+    assert_eq!(&noncanonical[section..section + 4], &[0; 4]);
+    noncanonical.splice(section..section + 4, [0, 0, 0, 4, 0, 0, 0, 0]);
+    let normalized = dir.join("normalizes.psd");
+    std::fs::write(&normalized, &noncanonical).unwrap();
+    let difference = run().arg(&normalized).output().unwrap();
+    assert_eq!(difference.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&difference.stderr).contains("first difference at byte 37"));
+    assert_eq!(std::fs::read(&normalized).unwrap(), noncanonical);
+
     let mixed = run().args([&broken, &valid]).output().unwrap();
     assert_eq!(mixed.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&mixed.stderr).contains("broken.psd: parse:"));
