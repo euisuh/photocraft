@@ -16,6 +16,9 @@ fn check(path: &Path, max_bytes: usize) -> Result<(), String> {
     if let Some(offset) = report.first_difference {
         return Err(format!("first difference at byte {offset} ({} input bytes, {} rewritten bytes)", report.input_bytes, report.rewritten_bytes));
     }
+    if let Some(error) = report.layer_error {
+        return Err(format!("PSD layer records could not be read: {error}"));
+    }
     println!("{}: byte-identical ({} bytes, {} layer records)", path.display(), report.input_bytes, report.layer_records);
     Ok(())
 }

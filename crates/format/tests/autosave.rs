@@ -254,3 +254,26 @@ fn failed_cleanup_after_commit_does_not_fail_the_save() {
     assert_eq!(load_path(&dir).unwrap(), doc);
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn new_recovery_snapshot_has_private_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    fn check_tree(dir: &std::path::Path) {
+        let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        for item in std::fs::read_dir(dir).unwrap() {
+            let item = item.unwrap();
+            if item.file_type().unwrap().is_dir() {
+                check_tree(&item.path());
+            } else {
+                assert_eq!(item.metadata().unwrap().permissions().mode() & 0o777, 0o600, "{:?}", item.path());
+            }
+        }
+    }
+    let root = temp_dir("recovery-modes");
+    let dir = root.join("autosave");
+    save_once(&dir, "doc", version(1, 3, ColorMode::Rgb));
+    check_tree(&dir);
+    std::fs::remove_dir_all(root).unwrap();
+}

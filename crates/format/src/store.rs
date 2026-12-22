@@ -122,9 +122,12 @@ pub fn read_entry(file: &mut impl std::io::Read, len: u64, max: usize, path: &st
 /// The saver checks the same bound, so every bundle it writes loads again.
 const MAX_MANIFEST_DEPTH: usize = 3 * (convert::MAX_GROUP_DEPTH + 1) + 64;
 
-/// Rejects JSON nested deeper than [`MAX_MANIFEST_DEPTH`] with a linear scan (no recursion), so
-/// parsing with serde_json's recursion limit disabled can't exhaust the stack on hostile input.
-fn check_manifest_depth(json: &[u8]) -> Result<()> {
+const MAX_MANIFEST_MEMBERS: usize = 2_000_000;
+const MAX_MANIFEST_LAYERS: usize = 32_768;
+
+/// Bound stack depth and the number of allocations before building the JSON tree.
+fn check_manifest_structure(json: &[u8], max_members: usize) -> Result<()> {
+    let mut members = 0;
     let (mut depth, mut in_str, mut escaped) = (0usize, false, false);
     for &b in json {
         if in_str {
@@ -135,6 +138,13 @@ fn check_manifest_depth(json: &[u8]) -> Result<()> {
                 _ => {}
             }
             continue;
+        }
+        // Count collection openings and separators before serde allocates its JSON tree.
+        if matches!(b, b'[' | b'{' | b',' | b':') {
+            members += 1;
+            if members > max_members {
+                return Err(FormatError::LimitExceeded(format!("manifest exceeds {max_members} structural elements")));
+            }
         }
         match b {
             b'"' => in_str = true,
@@ -154,22 +164,36 @@ fn check_manifest_depth(json: &[u8]) -> Result<()> {
 pub(crate) fn read_manifest(src: &dyn ByteSource, opts: &LoadOptions) -> Result<Manifest> {
     let raw = src.get(MANIFEST, opts.max_manifest_bytes)?;
     // serde_json stops at 128 levels (about 40 nested groups); the bounded check replaces that limit.
-    check_manifest_depth(&raw)?;
+    check_manifest_structure(&raw, MAX_MANIFEST_MEMBERS)?;
     let mut de = serde_json::Deserializer::from_slice(&raw);
     de.disable_recursion_limit();
     let mut v = <serde_json::Value as serde::Deserialize>::deserialize(&mut de)?;
     de.end()?;
     crate::migrate::migrate(&mut v)?;
+    let mut remaining_layers = MAX_MANIFEST_LAYERS;
+    check_layer_budget(v.pointer("/document/layers").and_then(serde_json::Value::as_array), &mut remaining_layers)?;
     let layers = take_array(&mut v, "/document/layers");
     let mut m: Manifest = serde_json::from_value(v)?;
     m.document.layers = layers_from_json(layers)?;
     Ok(m)
 }
 
+// Count layers cumulatively before reserving any typed layer vectors.
+fn check_layer_budget(layers: Option<&Vec<serde_json::Value>>, remaining: &mut usize) -> Result<()> {
+    if let Some(layers) = layers {
+        *remaining = remaining.checked_sub(layers.len()).ok_or_else(|| FormatError::LimitExceeded(format!("manifest exceeds {MAX_MANIFEST_LAYERS} layers")))?;
+        for layer in layers {
+            check_layer_budget(layer.pointer("/content/children").and_then(serde_json::Value::as_array), remaining)?;
+        }
+    }
+    Ok(())
+}
+
 /// Decodes layers one at a time, group children first. Decoding the whole tree in one go costs
 /// kilobytes of stack per nesting level; here each level only holds a few pointers.
 fn layers_from_json(values: Vec<serde_json::Value>) -> Result<Vec<LayerM>> {
-    let mut out = Vec::with_capacity(values.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(values.len()).map_err(|e| FormatError::LimitExceeded(format!("cannot reserve manifest layers: {e}")))?;
     for mut v in values {
         let children = layers_from_json(take_array(&mut v, "/content/children"))?;
         out.push(layer_from_json(v, children)?);
@@ -498,7 +522,7 @@ pub(crate) fn plain_directory_or_missing(path: &Path) -> Result<()> {
 /// Use the canonical root after creation so a later replacement of the caller's path cannot
 /// redirect subsequent bundle operations. The caller may choose a symlinked root, but managed
 /// subdirectories and files below its resolved target must not be symlinks.
-fn bundle_root(dir: &Path) -> Result<PathBuf> {
+fn bundle_root(dir: &Path, private: bool) -> Result<PathBuf> {
     let dir: PathBuf = dir.components().collect();
     std::fs::create_dir_all(&dir)?;
     let root = std::fs::canonicalize(&dir)?;
@@ -507,7 +531,7 @@ fn bundle_root(dir: &Path) -> Result<PathBuf> {
         let path = root.join(sub);
         plain_directory_or_missing(&path)?;
         if !path.exists() {
-            match std::fs::create_dir(&path) {
+            match bundle_dir_builder(private).create(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
@@ -519,6 +543,42 @@ fn bundle_root(dir: &Path) -> Result<PathBuf> {
         }
     }
     Ok(root)
+}
+
+pub(crate) fn bundle_dir_builder(private: bool) -> std::fs::DirBuilder {
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
+        if private {
+            builder.mode(0o700);
+        }
+        builder
+    };
+    #[cfg(not(unix))]
+    let _ = private;
+    builder
+}
+
+// A stable lock file coordinates writers even when the manifest is replaced.
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_bundle(dir: &Path) -> Result<std::fs::File> {
+    let path = dir.join(".write.lock");
+    plain_file_or_missing(&path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    }
+    let lock = options.open(&path)?;
+    lock.lock()?;
+    if !lock.metadata()?.is_file() || same_file::Handle::from_file(lock.try_clone()?)? != same_file::Handle::from_path(&path)? {
+        return Err(unsafe_bundle_entry(&path));
+    }
+    Ok(lock)
 }
 
 fn validate_bundle_file(root: &Path, path: &Path) -> Result<()> {
@@ -533,7 +593,7 @@ fn validate_bundle_file(root: &Path, path: &Path) -> Result<()> {
     plain_file_or_missing(path)
 }
 
-fn write_bundle_file(root: &Path, path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_bundle_file(root: &Path, path: &Path, data: &[u8], private: bool) -> Result<()> {
     validate_bundle_file(root, path)?;
     let parent = path.parent().ok_or_else(|| unsafe_bundle_entry(path))?;
     let name = path.file_name().ok_or_else(|| unsafe_bundle_entry(path))?;
@@ -560,12 +620,14 @@ fn write_bundle_file(root: &Path, path: &Path, data: &[u8]) -> Result<()> {
         }
         validate_bundle_file(root, path)?;
         file.write_all(data)?;
-        match crate::atomic::publish_permissions(path) {
-            Ok(permissions) => file.set_permissions(permissions)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        if !private {
+            match crate::atomic::publish_permissions(path) {
+                Ok(permissions) => crate::atomic::best_effort_chmod(file.set_permissions(permissions))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-        file.sync_all()?;
+        crate::atomic::sync_file(&file)?;
         drop(file);
         // Recheck the parent and target just before publishing. rename replaces a symlink
         // itself, never its referent, even if one appears after this check.
@@ -573,7 +635,7 @@ fn write_bundle_file(root: &Path, path: &Path, data: &[u8]) -> Result<()> {
         crate::atomic::retry_rename(crate::atomic::RenameRetry::platform(), || std::fs::rename(&tmp, path))?;
         #[cfg(unix)]
         {
-            let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+            let _ = std::fs::File::open(parent).and_then(|d| crate::atomic::sync_file(&d));
         }
         Ok(())
     })();
@@ -764,6 +826,9 @@ impl PcraftWriter {
         admit_canvas(doc.size, limits)?;
         self.hash_cache.retain(|_, (w, _)| w.strong_count() > 0);
         convert::check_nesting(&doc.layers)?;
+        if doc.layer_count() > MAX_MANIFEST_LAYERS {
+            return Err(FormatError::LimitExceeded(format!("manifest exceeds {MAX_MANIFEST_LAYERS} layers")));
+        }
         let mut c = Collect { hash_cache: Some(&mut self.hash_cache), ..Default::default() };
         let document = convert::doc_m(doc, &mut c);
         check_save_budget(c.tile_sizes.values().copied(), c.blobs.values().map(|b| b.len()), limits)?;
@@ -791,7 +856,7 @@ impl PcraftWriter {
         if manifest.len() > limits.max_manifest_bytes {
             return Err(FormatError::LimitExceeded(format!("manifest exceeds {} bytes", limits.max_manifest_bytes)));
         }
-        check_manifest_depth(&manifest)?;
+        check_manifest_structure(&manifest, MAX_MANIFEST_MEMBERS)?;
         let stats = SaveStats { tiles_total: c.tiles.len(), blobs_total: c.blobs.len(), manifest_bytes: manifest.len(), ..Default::default() };
         let mut objects = BTreeMap::new();
         for (h, (t, s)) in c.tiles {
@@ -845,8 +910,14 @@ impl PcraftWriter {
     /// rewrites missing or damaged objects, then writes the manifest
     /// atomically and removes unreferenced objects.
     pub fn save_dir(&mut self, doc: &Document, dir: &Path, opts: &SaveOptions) -> Result<SaveStats> {
-        let canonical_dir = bundle_root(dir)?;
+        self.save_dir_with_mode(doc, dir, opts, false)
+    }
+
+    pub(crate) fn save_dir_with_mode(&mut self, doc: &Document, dir: &Path, opts: &SaveOptions, private: bool) -> Result<SaveStats> {
+        let canonical_dir = bundle_root(dir, private)?;
         let dir = canonical_dir.as_path();
+        #[cfg(not(target_arch = "wasm32"))]
+        let _lock = lock_bundle(dir)?;
         let existing = list_objects(dir)?;
         // Reject a hostile existing entry before writing any object or manifest. This also
         // covers entries that this save would otherwise leave untouched or garbage-collect.
@@ -903,7 +974,7 @@ impl PcraftWriter {
             }
             let compressed = obj.compressed();
             obj.check_compressed_size(compressed.len(), &limits)?;
-            write_bundle_file(dir, &object_path, &compressed)?;
+            write_bundle_file(dir, &object_path, &compressed, private)?;
             let written = path_signature(&object_path)?;
             if let Some(cache) = &mut self.verified_directory {
                 match written {
@@ -917,7 +988,7 @@ impl PcraftWriter {
             }
         }
         for (name, data) in &p.previews {
-            write_bundle_file(dir, &dir.join(name), data)?;
+            write_bundle_file(dir, &dir.join(name), data, private)?;
         }
         // Pin all GC directories before removing stale previews or objects.
         // Unix cleanup then stays within these directories even if a pathname is swapped.
@@ -932,7 +1003,7 @@ impl PcraftWriter {
                 }
             }
         }
-        write_bundle_file(dir, &dir.join(MANIFEST), &p.manifest)?;
+        write_bundle_file(dir, &dir.join(MANIFEST), &p.manifest, private)?;
         // The manifest is committed: the save has succeeded. Removing objects it no longer
         // references is best-effort housekeeping (a vanished or locked file must not turn a
         // complete save into a reported failure); a leftover is retried on the next save.
@@ -1071,4 +1142,15 @@ fn list_objects(dir: &Path) -> Result<HashSet<String>> {
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     crate::atomic::atomic_write(path, data)?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn manifest_collection_budgets_are_cumulative() {
+    assert!(check_manifest_structure(br#"{"a":[1,2],"b":[3,4]}"#, 7).is_err());
+    assert!(check_manifest_structure(br#"{"a":"[,]:{}"}"#, 2).is_ok());
+
+    let layers = serde_json::json!([{"content":{"children":[{},{}]}},{}]);
+    assert!(check_layer_budget(layers.as_array(), &mut 4).is_ok());
+    assert!(matches!(check_layer_budget(layers.as_array(), &mut 3), Err(FormatError::LimitExceeded(_))));
 }

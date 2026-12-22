@@ -88,7 +88,7 @@ impl AtomicFs for RealFs {
         }
     }
     fn copy_permissions(&self, from: &Path, to: &Path) -> io::Result<()> {
-        std::fs::set_permissions(to, publish_permissions(from)?)
+        best_effort_chmod(std::fs::set_permissions(to, publish_permissions(from)?))
     }
 }
 
@@ -191,7 +191,7 @@ pub fn atomic_write_with_progress(fs: &dyn AtomicFs, retry: RenameRetry, path: &
 
     // Keep the existing file's mode (e.g. 0600) instead of the process default.
     if let Err(e) = fs.copy_permissions(&target, &tmp)
-        && e.kind() != io::ErrorKind::NotFound
+        && !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported)
     {
         let _ = fs.remove(&tmp);
         return Err(write_error(e, path, &dir));
@@ -205,6 +205,13 @@ pub fn atomic_write_with_progress(fs: &dyn AtomicFs, retry: RenameRetry, path: &
     // the save as failed, so it is best effort.
     let _ = fs.sync_dir(&dir);
     Ok(())
+}
+
+pub(crate) fn best_effort_chmod(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported) => Ok(()),
+        other => other,
+    }
 }
 
 // An empty sibling gets the directory's creation mode through the kernel without

@@ -39,6 +39,20 @@ fn older_bundles_without_text_metadata_still_load() {
 }
 
 #[test]
+fn rejects_large_manifest_collections_before_typed_decode() {
+    let read_json = |json: &str| {
+        let mut zip = zip::ZipWriter::new();
+        zip.add("manifest.json", json.as_bytes()).unwrap();
+        read_manifest(&zip.finish().unwrap())
+    };
+    let layers = format!(r#"{{"format_version":1,"document":{{"layers":[{{"content":{{"children":[{}{{}}]}}}},{{}}]}}}}"#, "{},".repeat(32_767));
+    assert!(matches!(read_json(&layers), Err(FormatError::LimitExceeded(e)) if e.contains("layers")));
+
+    let objects = format!(r#"{{"format_version":1,"unknown":[{}0]}}"#, "0,".repeat(2_000_000));
+    assert!(matches!(read_json(&objects), Err(FormatError::LimitExceeded(e)) if e.contains("structural elements")));
+}
+
+#[test]
 fn truncation_never_panics_and_fails() {
     let b = sample();
     let step = (b.len() / 200).max(1);

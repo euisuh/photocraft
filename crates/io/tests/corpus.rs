@@ -404,6 +404,7 @@ fn run_oracle(src: &Source) {
         let group = group_of(&name, src.group_depth);
         if let Some(report) = &mut report {
             use std::fmt::Write as _;
+            let format = format_check_status(photocraft_psd::check::roundtrip(p, photocraft_psd::check::DEFAULT_MAX_BYTES));
             let status = match outcome {
                 Outcome::Pass | Outcome::ThumbPass => "Pass",
                 Outcome::Diff => "Differs",
@@ -414,9 +415,10 @@ fn run_oracle(src: &Source) {
             let roundtrip = rt.map_or_else(|| "—".into(), |delta| format!("{delta:.6}"));
             writeln!(
                 report,
-                "<tr><td>{}</td><td>{}</td><td>{status}</td><td>{metric}</td><td>{error}</td><td>{bad}</td><td>{roundtrip}</td></tr>",
+                "<tr><td>{}</td><td>{}</td><td>{status}</td><td>{metric}</td><td>{error}</td><td>{bad}</td><td>{roundtrip}</td><td>{}</td></tr>",
                 html(&group),
-                html(&name)
+                html(&name),
+                html(&format)
             )
             .unwrap();
         }
@@ -454,13 +456,6 @@ fn run_oracle(src: &Source) {
     eprintln!("{label}: export -> re-import renders the same for {rt_same} files; differs for {}: {}", rt_diff.len(), rt_diff.join(", "));
     let block_errors = BLOCK_ERRORS.with(|b| b.borrow().clone());
     eprintln!("{label}: exported files whose tagged blocks fail the strict re-parse: {}", block_errors.len());
-    if std::env::var_os("PHOTOCRAFT_CORPUS_STRICT").is_some() {
-        assert_eq!(errors, 0);
-    }
-    assert!(crashes.is_empty(), "{label}: panics (Rule 9): {crashes:?}");
-    assert!(block_errors.is_empty(), "{label}: exported tagged blocks fail the strict re-parse (#200): {block_errors:?}");
-    assert!(pass >= src.pass_floor, "{label}: oracle pass count {pass} fell below the floor {}", src.pass_floor);
-    assert!(rt_same >= src.roundtrip_floor, "{label}: export round trip {rt_same} fell below the floor {}: {rt_diff:?}", src.roundtrip_floor);
     if let (Some(path), Some(rows)) = (report_path, report) {
         let group_rows: String =
             groups.iter().map(|(group, (pass, total))| format!("<tr><td>{}</td><td>{pass}</td><td>{total}</td></tr>", html(group))).collect();
@@ -475,11 +470,43 @@ Errors are in normalized pixel units; the bad-pixel threshold is 2/255 for merge
 <table><thead><tr><th>Group</th><th>Passed</th><th>Tested</th></tr></thead><tbody>{group_rows}</tbody></table>
 <h2>By file</h2>
 <p>Round-trip error compares the CPU composite before export and after re-import.</p>
-<table><thead><tr><th>Group</th><th>File</th><th>Result</th><th>Error metric</th><th>Error</th><th>Bad pixels (%)</th><th>Round-trip error</th></tr></thead><tbody>{rows}</tbody></table></html>",
+<table><thead><tr><th>Group</th><th>File</th><th>Result</th><th>Error metric</th><th>Error</th><th>Bad pixels (%)</th><th>Round-trip error</th><th>Standalone PSD check</th></tr></thead><tbody>{rows}</tbody></table></html>",
             files.len(),
             html(src.label),
         )).unwrap();
     }
+    if std::env::var_os("PHOTOCRAFT_CORPUS_STRICT").is_some() {
+        assert_eq!(errors, 0);
+    }
+    assert!(crashes.is_empty(), "{label}: panics (Rule 9): {crashes:?}");
+    assert!(block_errors.is_empty(), "{label}: exported tagged blocks fail the strict re-parse (#200): {block_errors:?}");
+    assert!(pass >= src.pass_floor, "{label}: oracle pass count {pass} fell below the floor {}", src.pass_floor);
+    assert!(rt_same >= src.roundtrip_floor, "{label}: export round trip {rt_same} fell below the floor {}: {rt_diff:?}", src.roundtrip_floor);
+}
+
+fn format_check_status(check: Result<photocraft_psd::check::Roundtrip, String>) -> String {
+    match check {
+        Err(error) => error,
+        Ok(report) => {
+            let bytes = report.first_difference.map_or_else(|| "Byte-identical".into(), |offset| format!("First difference at byte {offset}"));
+            match report.layer_error {
+                Some(error) => format!("{bytes}. Unreadable layers: {error}"),
+                None => format!("{bytes}. {} layer records", report.layer_records),
+            }
+        }
+    }
+}
+
+#[test]
+fn report_distinguishes_opaque_preservation_from_readable_layers() {
+    let report = photocraft_psd::check::Roundtrip {
+        input_bytes: 32,
+        rewritten_bytes: 32,
+        first_difference: None,
+        layer_records: 0,
+        layer_error: Some("truncated layer block".into()),
+    };
+    assert_eq!(format_check_status(Ok(report)), "Byte-identical. Unreadable layers: truncated layer block");
 }
 
 fn html(value: &str) -> String {

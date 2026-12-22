@@ -38,6 +38,20 @@ fn checks_all_inputs_without_rewriting_them() {
     assert!(String::from_utf8_lossy(&difference.stderr).contains("first difference at byte 37"));
     assert_eq!(std::fs::read(&normalized).unwrap(), noncanonical);
 
+    // A malformed global layer block is preserved verbatim.
+    flat.global_blocks.push(photocraft_psd::tagged::TaggedBlock { signature: *b"8BIM", key: *b"Layr", data: vec![0, 1], padding: None });
+    let opaque = flat.to_bytes().unwrap();
+    let unreadable = dir.join("opaque.psd");
+    std::fs::write(&unreadable, &opaque).unwrap();
+    let report = photocraft_psd::check::roundtrip(&unreadable, 1024).unwrap();
+    assert_eq!(report.first_difference, None);
+    assert!(report.layer_error.is_some());
+    let rejected = run().arg(&unreadable).output().unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("layer records could not be read"));
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(std::fs::read(&unreadable).unwrap(), opaque);
+
     let mixed = run().args([&broken, &valid]).output().unwrap();
     assert_eq!(mixed.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&mixed.stderr).contains("broken.psd: parse:"));

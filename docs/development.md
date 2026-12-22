@@ -597,18 +597,11 @@ files are automatically removed on Windows; CUPS needs none.
 
 Use `cargo run --release -p photocraft-psd --bin psd-check -- file.psd` to check the
 standalone parser and writer on your own files. The checker reports the first differing byte
-and both lengths when a round trip differs.
+and both lengths when a round trip differs. It also fails when the layer records cannot be read.
 
-Generate the nightly site's per-file PhotoCraft results locally with the pinned Photoshop corpus.
-
-```sh
-cargo xtask corpus --photoshop
-PHOTOCRAFT_FIDELITY_REPORT="$PWD/psd-fidelity.html" cargo test --release --locked \
-  -p photocraft-io --features corpus --test corpus photoshop_oracle_corpus
-```
-
-The report uses the same CPU compositor, merged-image and thumbnail comparisons, and
-pass criteria as the corpus test. The group column follows the corpus directory layout.
+The [PSD conformance report guide](../book/src/formats/psd-compatibility.md) shows how to download
+or generate the HTML reports. The reports use the same CPU compositor, merged-image and thumbnail
+comparisons, and pass criteria as the corpus tests. The group column follows the corpus directory layout.
 
 `cargo xtask perf --update-baseline` refuses to replace the baseline when the
 one-minute load average exceeds available CPU cores at a recorded sample.

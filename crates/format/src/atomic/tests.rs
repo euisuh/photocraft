@@ -38,7 +38,7 @@ struct Faulty {
     fail_write_after: Option<usize>,
     /// Fail every rename with this kind.
     fail_rename: Option<io::ErrorKind>,
-    fail_permissions: bool,
+    fail_permissions: Option<io::ErrorKind>,
     /// Fail the first N renames with PermissionDenied (a transient lock), then succeed.
     locked_renames: Cell<u32>,
     renames: Cell<u32>,
@@ -71,8 +71,8 @@ impl AtomicFs for Faulty {
         RealFs.sync_dir(dir)
     }
     fn copy_permissions(&self, from: &Path, to: &Path) -> io::Result<()> {
-        if self.fail_permissions {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected permission-copy failure"));
+        if let Some(kind) = self.fail_permissions {
+            return Err(io::Error::new(kind, "injected permission-copy failure"));
         }
         RealFs.copy_permissions(from, to)
     }
@@ -112,8 +112,8 @@ fn permission_copy_failure_preserves_the_destination() {
     let d = TempDir::new("permission-failure");
     let path = d.0.join("doc.psd");
     std::fs::write(&path, ORIGINAL).unwrap();
-    let fs = Faulty { fail_permissions: true, ..Default::default() };
-    assert_eq!(atomic_write_with(&fs, NO_RETRY, &path, b"replacement").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    let fs = Faulty { fail_permissions: Some(io::ErrorKind::Other), ..Default::default() };
+    assert_eq!(atomic_write_with(&fs, NO_RETRY, &path, b"replacement").unwrap_err().kind(), io::ErrorKind::Other);
     assert_eq!(std::fs::read(path).unwrap(), ORIGINAL);
     assert_eq!(fs.renames.get(), 0);
     assert_no_temp(&d.0);
@@ -318,4 +318,23 @@ fn new_save_follows_umask() {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn save_succeeds_when_the_filesystem_refuses_chmod() {
+    let d = TempDir::new("no-chmod");
+    let path = d.0.join("doc.psd");
+    for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::Unsupported] {
+        std::fs::write(&path, ORIGINAL).unwrap();
+        let fs = Faulty { fail_permissions: Some(kind), ..Default::default() };
+        atomic_write_with(&fs, NO_RETRY, &path, b"replacement").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        assert_eq!(fs.renames.get(), 1);
+        assert_no_temp(&d.0);
+    }
 }

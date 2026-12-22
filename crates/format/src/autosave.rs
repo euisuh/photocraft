@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use photocraft_doc::Document;
 use serde::{Deserialize, Serialize};
 
-use crate::store::write_atomic;
+use crate::store::{bundle_dir_builder, plain_directory_or_missing, write_bundle_file};
 use crate::{FormatError, PcraftWriter, Result, SaveOptions, SaveStats};
 
 /// Sidecar describing an autosave.
@@ -62,6 +62,7 @@ type CompletedWrites = Arc<Mutex<Vec<SaveOutcome>>>;
 pub struct Autosaver {
     dir: PathBuf,
     key: String,
+    store_owned: bool,
     tx: Option<Sender<Job>>,
     handle: Option<JoinHandle<()>>,
     last: Arc<Mutex<Option<Result<SaveStats>>>>,
@@ -77,7 +78,10 @@ fn sanitize(key: &str) -> String {
 impl Autosaver {
     /// `key` identifies the document across autosaves (e.g. its DocId).
     pub fn new(recovery_dir: impl Into<PathBuf>, key: &str) -> Self {
-        let dir = recovery_dir.into();
+        Self::start(recovery_dir.into(), key, false)
+    }
+
+    fn start(dir: PathBuf, key: &str, store_owned: bool) -> Self {
         let key = sanitize(key);
         let (tx, rx) = mpsc::channel::<Job>();
         let last = Arc::new(Mutex::new(None));
@@ -88,7 +92,7 @@ impl Autosaver {
         let completed2 = completed.clone();
         // A thread that never started must not look like a working autosave: record the
         // failure where `last_result`/`flush` report it, so recovery health checks see it.
-        let spawned = std::thread::Builder::new().name(format!("autosave-{key}")).spawn(move || worker(rx, bundle, sidecar, last2, completed2));
+        let spawned = std::thread::Builder::new().name(format!("autosave-{key}")).spawn(move || worker(rx, bundle, sidecar, last2, completed2, store_owned));
         let handle = match spawned {
             Ok(h) => Some(h),
             Err(e) => {
@@ -96,7 +100,7 @@ impl Autosaver {
                 None
             }
         };
-        Autosaver { dir, key, tx: Some(tx), handle, last, completed }
+        Autosaver { dir, key, store_owned, tx: Some(tx), handle, last, completed }
     }
 
     pub fn bundle_path(&self) -> PathBuf {
@@ -146,7 +150,7 @@ impl Autosaver {
     /// The document was saved normally or closed: drop its recovery data.
     pub fn discard(mut self) -> Result<()> {
         self.shutdown();
-        remove_entry(&self.dir, &self.key)
+        if self.store_owned { remove_entry(&self.dir, &self.key) } else { discard_key(&self.dir, &self.key) }
     }
 
     fn shutdown(&mut self) {
@@ -163,7 +167,7 @@ impl Drop for Autosaver {
     }
 }
 
-fn worker(rx: Receiver<Job>, bundle: PathBuf, sidecar: PathBuf, last: Arc<Mutex<Option<Result<SaveStats>>>>, completed: CompletedWrites) {
+fn worker(rx: Receiver<Job>, bundle: PathBuf, sidecar: PathBuf, last: Arc<Mutex<Option<Result<SaveStats>>>>, completed: CompletedWrites, store_owned: bool) {
     let mut writer = PcraftWriter::new();
     while let Ok(mut job) = rx.recv() {
         // Coalesce: skip to the newest queued snapshot.
@@ -171,13 +175,21 @@ fn worker(rx: Receiver<Job>, bundle: PathBuf, sidecar: PathBuf, last: Arc<Mutex<
             job = newer;
         }
         let r = (|| {
-            std::fs::create_dir_all(&bundle)?;
-            let stats = writer.save_dir(&job.snapshot, &bundle, &job.opts)?;
+            let dir = bundle.parent().ok_or_else(|| std::io::Error::other("recovery bundle has no parent"))?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let _lock = if store_owned { None } else { Some(lock_entry(dir, &job.info.key, true)?) };
+            #[cfg(target_arch = "wasm32")]
+            let _ = store_owned;
+            private_recovery_dir(dir)?;
+            private_recovery_dir(&bundle)?;
+            let stats = writer.save_dir_with_mode(&job.snapshot, &bundle, &job.opts, true)?;
             let metadata = serde_json::to_vec_pretty(&job.info)?;
             if metadata.len() as u64 > MAX_SIDECAR_BYTES {
                 return Err(FormatError::LimitExceeded("recovery sidecar exceeds 64 KiB".into()));
             }
-            write_atomic(&sidecar, &metadata)?;
+            let root = std::fs::canonicalize(dir)?;
+            let name = sidecar.file_name().ok_or_else(|| std::io::Error::other("recovery sidecar has no filename"))?;
+            write_bundle_file(&root, &root.join(name), &metadata, true)?;
             Ok(stats)
         })();
         if let Ok(mut results) = completed.lock() {
@@ -258,7 +270,45 @@ pub fn recover(entry: &RecoveryEntry) -> Result<Document> {
 
 /// Delete a recovery entry.
 pub fn discard_recovery(recovery_dir: &Path, entry: &RecoveryEntry) -> Result<()> {
-    remove_entry(recovery_dir, &entry.info.key)
+    discard_key(recovery_dir, &entry.info.key)
+}
+
+fn discard_key(dir: &Path, key: &str) -> Result<()> {
+    if key.is_empty() || sanitize(key) != key {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid recovery key").into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if missing(dir.to_path_buf()) {
+            return Ok(());
+        }
+        let lock = lock_entry(dir, key, true)?;
+        remove_entry(dir, key)?;
+        remove_unused_lock(dir, key, &lock);
+        Ok(())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = dir;
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+    }
+}
+
+fn private_recovery_dir(dir: &Path) -> Result<()> {
+    plain_directory_or_missing(dir)?;
+    bundle_dir_builder(true).recursive(true).create(dir)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, fchmod, open};
+        use std::os::unix::fs::PermissionsExt;
+        let fd = open(dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+            .map(std::fs::File::from)
+            .map_err(std::io::Error::from)?;
+        if fd.metadata()?.permissions().mode() & 0o077 != 0 {
+            fchmod(&fd, Mode::RUSR | Mode::WUSR | Mode::XUSR).map_err(std::io::Error::from)?;
+        }
+    }
+    Ok(())
 }
 
 // An opener can race the sweep's unlink. Verify identity after acquiring the lock
@@ -266,7 +316,10 @@ pub fn discard_recovery(recovery_dir: &Path, entry: &RecoveryEntry) -> Result<()
 #[cfg(not(target_arch = "wasm32"))]
 fn lock_entry(dir: &Path, key: &str, create: bool) -> std::io::Result<std::fs::File> {
     if create {
-        std::fs::create_dir_all(dir)?;
+        private_recovery_dir(dir).map_err(|e| match e {
+            FormatError::Io(io) => io,
+            other => std::io::Error::other(other),
+        })?;
     }
     let path = dir.join(format!("{key}.lock"));
     let mut options = std::fs::OpenOptions::new();
@@ -274,7 +327,7 @@ fn lock_entry(dir: &Path, key: &str, create: bool) -> std::io::Result<std::fs::F
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        options.mode(0o600).custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
     }
     let lock = options.open(&path)?;
     lock.try_lock().map_err(std::io::Error::from)?;
@@ -319,6 +372,7 @@ pub struct RecoveryStore {
     savers: HashMap<u64, Autosaver>,
     adopted: HashMap<u64, String>,
     cleanup: Vec<JoinHandle<()>>,
+    startup_sweep: Arc<Mutex<Option<JoinHandle<()>>>>,
     next_key: u64,
     claims: Arc<Mutex<HashMap<String, std::fs::File>>>,
 }
@@ -331,14 +385,26 @@ impl RecoveryStore {
         let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let session = format!("{t:x}_{:x}_{:x}", std::process::id(), STORES.fetch_add(1, Ordering::Relaxed));
         let dir = recovery_dir.into();
-        RecoveryStore { dir, session, savers: HashMap::new(), adopted: HashMap::new(), cleanup: Vec::new(), next_key: 0, claims: Arc::default() }
+        RecoveryStore {
+            dir,
+            session,
+            savers: HashMap::new(),
+            adopted: HashMap::new(),
+            cleanup: Vec::new(),
+            startup_sweep: Arc::default(),
+            next_key: 0,
+            claims: Arc::default(),
+        }
     }
 
-    /// Queue startup maintenance independently of recovery discovery.
+    /// Queue startup maintenance. Discovery waits for it on its background thread.
     pub fn sweep_background(&mut self) -> std::io::Result<()> {
         let dir = self.dir.clone();
         let job = std::thread::Builder::new().name("autosave-sweep".into()).spawn(move || sweep_orphans(&dir, ORPHAN_AGE))?;
-        self.cleanup.push(job);
+        let mut sweep = self.startup_sweep.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(previous) = sweep.replace(job) {
+            let _ = previous.join();
+        }
         Ok(())
     }
 
@@ -346,7 +412,14 @@ impl RecoveryStore {
     pub fn discovery(&self) -> impl FnMut() -> Vec<RecoveryEntry> + Send + 'static {
         let dir = self.dir.clone();
         let claims = self.claims.clone();
+        let sweep = self.startup_sweep.clone();
         move || {
+            {
+                let mut pending = sweep.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(job) = pending.take() {
+                    let _ = job.join();
+                }
+            }
             list_recovery(&dir)
                 .into_iter()
                 .filter(|entry| {
@@ -410,7 +483,7 @@ impl RecoveryStore {
                     self.claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone(), lock);
                     key
                 };
-                entry.insert(Autosaver::new(&self.dir, &key))
+                entry.insert(Autosaver::start(self.dir.clone(), &key, true))
             }
         };
         saver.request_checked(doc.clone(), revision, original_path, SaveOptions::default())
@@ -472,6 +545,9 @@ impl RecoveryStore {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for RecoveryStore {
     fn drop(&mut self) {
+        if let Some(job) = self.startup_sweep.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            let _ = job.join();
+        }
         for job in self.cleanup.drain(..) {
             let _ = job.join();
         }
@@ -622,6 +698,10 @@ mod tests {
         let saver = first.savers.remove(&doc.id.0).unwrap();
         assert!(saver.flush().unwrap().is_ok());
         let entry = list_recovery(&dir).pop().unwrap();
+        assert!(matches!(discard_recovery(&dir, &entry), Err(FormatError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock));
+        let mut invalid = entry.clone();
+        invalid.info.key = "../outside".into();
+        assert!(matches!(discard_recovery(&dir, &invalid), Err(FormatError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
         let mut second = RecoveryStore::new(&dir);
         assert!(second.discovery()().is_empty());
         assert!(second.adopt(1, &entry.info.key).is_err());
@@ -636,6 +716,32 @@ mod tests {
         sweep_orphans(&dir, ORPHAN_AGE);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         drop(second);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn discovery_waits_for_startup_sweep_to_release_the_entry() {
+        use photocraft_doc::{ColorMode, SampleType, Size};
+        let dir = std::env::temp_dir().join(format!("pcraft-discovery-sweep-{}", std::process::id()));
+        let saver = Autosaver::new(&dir, "previous");
+        saver.request(Arc::new(Document::new("previous", Size::new(1, 1), ColorMode::Rgb, SampleType::U8)), 1, None, SaveOptions::default());
+        saver.flush().unwrap().unwrap();
+        let store = RecoveryStore::new(&dir);
+        let lock = lock_entry(&dir, "previous", true).unwrap();
+        let (release, wait) = mpsc::channel();
+        *store.startup_sweep.lock().unwrap() = Some(std::thread::spawn(move || {
+            wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            drop(lock);
+        }));
+        let mut discover = store.discovery();
+        let (send, result) = mpsc::channel();
+        let search = std::thread::spawn(move || send.send(discover()).unwrap());
+        assert!(result.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+        release.send(()).unwrap();
+        assert_eq!(result.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), list_recovery(&dir));
+        search.join().unwrap();
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

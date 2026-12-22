@@ -28,8 +28,8 @@
 </p>
 
 <p align="center">
-  <a href="https://storytold.github.io/photocraft/editor/">Try it in the browser</a> ·
-  <a href="https://storytold.github.io/photocraft/">Docs</a> ·
+  <a href="#web-webassembly">Web download</a> ·
+  <a href="book/src/SUMMARY.md">Docs</a> ·
   <a href="https://getartcraft.com/apps/photocraft"><b>PhotoCraft on getartcraft.com</b></a> ·
   <a href="https://getartcraft.com/">ArtCraft</a> ·
   <a href="https://getartcraft.com/apps">All Crafting Apps</a>
@@ -392,9 +392,10 @@ RISC-V (riscv64): `photocraft-<ver>-linux-riscv64.tar.gz` only, built against Ub
 
 ### Web (WebAssembly)
 
-The [browser editor](https://storytold.github.io/photocraft/editor/) uses the latest stable release.
-See the [PSD compatibility dashboard](https://storytold.github.io/photocraft/formats/psd-compatibility.html)
-for rendering and export round-trip results across the Photoshop, psd-tools, and ag-psd samples.
+Download `photocraft-web-<ver>.zip` from the [latest release](https://github.com/storytold/photocraft/releases/latest).
+See the [web hosting guide](packaging/web/README.md#docker) for Docker and static hosting.
+The [PSD conformance report guide](book/src/formats/psd-compatibility.md) explains how to download
+or reproduce byte-level and rendered-pixel results across the pinned Photoshop, psd-tools, and ag-psd samples.
 
 | Build | File | Notes |
 |---|---|---|

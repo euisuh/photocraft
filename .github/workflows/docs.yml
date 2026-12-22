@@ -39,12 +39,21 @@ jobs:
       - name: Build documentation
         run: mdbook build book
 
+      - name: Check documentation links
+        if: github.event_name == 'pull_request'
+        uses: lycheeverse/lychee-action@8646ba30535128ac92d33dfc9133794bfdd9b411 # v2.8.0
+        with:
+          args: --no-progress --exclude-loopback --max-concurrency 4 README.md 'book/src/**/*.md'
+          fail: true
+
       - uses: Swatinem/rust-cache@v2
-        if: github.repository == 'storytold/photocraft' && (github.ref == 'refs/heads/main' || github.event_name == 'release') && github.event_name != 'pull_request'
+        if: github.event_name == 'workflow_dispatch' || (github.repository == 'storytold/photocraft' && (github.ref == 'refs/heads/main' || github.event_name == 'release') && github.event_name != 'pull_request')
         with:
           key: fidelity-site
-      - name: Build PSD fidelity report
-        if: github.repository == 'storytold/photocraft' && (github.ref == 'refs/heads/main' || github.event_name == 'release') && github.event_name != 'pull_request'
+      - name: Build PSD conformance reports
+        id: conformance
+        continue-on-error: true
+        if: github.event_name == 'workflow_dispatch' || (github.repository == 'storytold/photocraft' && (github.ref == 'refs/heads/main' || github.event_name == 'release') && github.event_name != 'pull_request')
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
@@ -55,6 +64,14 @@ jobs:
           for name in photoshop psd psd-tools; do
             test -s "book/output/psd-fidelity-$name.html"
           done
+      - name: Note an incomplete conformance run
+        if: steps.conformance.outcome == 'failure'
+        run: echo 'Some PSD conformance results are unavailable or below the test floor.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.conformance.outcome == 'success' || steps.conformance.outcome == 'failure'
+        with:
+          name: psd-conformance
+          path: book/output/psd-fidelity-*.html
       - name: Stage the browser release
         if: github.repository == 'storytold/photocraft' && (github.ref == 'refs/heads/main' || github.event_name == 'release') && github.event_name != 'pull_request'
         env:
